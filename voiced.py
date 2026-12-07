@@ -570,9 +570,9 @@ def trusted(ip):
 # signature below, so the token itself never crosses the Wi-Fi.
 SKEW, SEEN = 60, {}
 
-def signed_ok(method, path, ts, sig, body):
+def signed_ok(method, path, ts, nonce, sig, body):
     """stage 3 (7.12.2026): a Wi-Fi caller SIGNS instead of sending the token: X-Voice-Ts (unix seconds) and
-    X-Voice-Sig = hex HMAC-SHA256(token, ts \n METHOD \n path \n body). The token never travels; a signature is good for
+    X-Voice-Nonce (random) and X-Voice-Sig = hex HMAC-SHA256(token, ts \n nonce \n METHOD \n path \n body). The token never travels; a signature is good for
     60 s and only once (a replay is refused), and it covers the body, so a captured request cannot be changed or repeated."""
     try:
         want = open(TOKENF).read().strip()
@@ -580,9 +580,9 @@ def signed_ok(method, path, ts, sig, body):
     except (OSError, TypeError, ValueError):
         return False
     now = time.time()
-    if len(want) < 32 or not sig or abs(now - t) > SKEW:
+    if len(want) < 32 or not sig or not nonce or len(nonce) > 64 or abs(now - t) > SKEW:
         return False
-    mac = hmac.new(want.encode(), b"%d\n%s\n%s\n" % (t, method.encode(), path.encode()) + body, hashlib.sha256).hexdigest()
+    mac = hmac.new(want.encode(), b"%d\n%s\n%s\n%s\n" % (t, nonce.encode(), method.encode(), path.encode()) + body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(mac, sig.strip().lower()):
         return False
     for k in [k for k, v in SEEN.items() if now - v > 2 * SKEW]:
@@ -621,7 +621,7 @@ class H(http.server.BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else b""
             self.rfile = io.BytesIO(body)            # the handlers read the body as before
-            ok = signed_ok(self.command, self.path, self.headers.get("X-Voice-Ts"), self.headers.get("X-Voice-Sig"), body)
+            ok = signed_ok(self.command, self.path, self.headers.get("X-Voice-Ts"), self.headers.get("X-Voice-Nonce"), self.headers.get("X-Voice-Sig"), body)
         if not ok:
             n = FAILS.get(ip, 0) + 1
             FAILS[ip] = n

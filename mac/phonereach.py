@@ -70,11 +70,11 @@ def save(s):
 
 
 def sign(tok, method, path, body):
-    """stage 3 (7.12.2026): the token never travels. X-Voice-Ts + X-Voice-Sig = HMAC-SHA256(token, ts\nMETHOD\npath\nbody),
+    """stage 3 (7.12.2026): the token never travels. X-Voice-Ts + X-Voice-Sig = HMAC-SHA256(token, ts\nnonce\nMETHOD\npath\nbody),
     good for 60 s and only once on the phone (voiced signed_ok)."""
-    ts = int(time.time())
-    sig = hmac.new(tok.encode(), b"%d\n%s\n%s\n" % (ts, method.encode(), path.encode()) + (body or b""), hashlib.sha256).hexdigest()
-    return {"X-Voice-Ts": str(ts), "X-Voice-Sig": sig}
+    ts, nonce = int(time.time()), secrets.token_hex(8)
+    sig = hmac.new(tok.encode(), b"%d\n%s\n%s\n%s\n" % (ts, nonce.encode(), method.encode(), path.encode()) + (body or b""), hashlib.sha256).hexdigest()
+    return {"X-Voice-Ts": str(ts), "X-Voice-Nonce": nonce, "X-Voice-Sig": sig}
 
 
 def http(base, path, data=None, timeout=1.5, tok=None):
@@ -119,7 +119,7 @@ def probe(pid, route, st):
             if not ip or not tok:
                 return None
             base = "http://%s:%d" % (ip, PORT)
-            h = http(base, "/health", timeout=0.8, tok=tok)
+            h = http(base, "/health", timeout=1.2, tok=tok)
             use_tok = True
         elif route == "tailscale":
             if not ts_running():
