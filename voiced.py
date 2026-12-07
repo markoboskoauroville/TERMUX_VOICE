@@ -205,6 +205,44 @@ def render_edge(text, lang, out, deadline=15.0):
             f.cancel()
     raise RuntimeError("edge: no audio after %d requests in %.1fs (%s)" % (n, time.time() - t0, ", ".join(errs) or "too slow"))
 
+def edge_wheel():
+    """edge-tts is pure Python: its wheel (sha256 checked against PyPI) is unpacked over the installed package.
+    Termux's pip was broken on the Nothing (7.12.2026: No module named 'pip._internal.operations.install.wheel')."""
+    import hashlib, zipfile, io, site
+    try:
+        meta = json.load(urllib.request.urlopen("https://pypi.org/pypi/edge-tts/json", timeout=20))
+        w = next(u for u in meta["urls"] if u["filename"].endswith("-py3-none-any.whl"))
+        data = urllib.request.urlopen(w["url"], timeout=60).read()
+        if hashlib.sha256(data).hexdigest() != w["digests"]["sha256"]:
+            log("edge-tts wheel: sha256 does not match, not installed")
+            return False
+        try:
+            import edge_tts
+            dest = os.path.dirname(os.path.dirname(edge_tts.__file__))
+        except Exception:
+            dest = site.getsitepackages()[0]
+        z = zipfile.ZipFile(io.BytesIO(data))
+        names = [n for n in z.namelist() if n.startswith("edge_tts/")]
+        shutil.rmtree(os.path.join(dest, "edge_tts.new"), ignore_errors=True)
+        for n in names:
+            t = os.path.join(dest, "edge_tts.new", n[len("edge_tts/"):])
+            if n.endswith("/"):
+                continue
+            os.makedirs(os.path.dirname(t), exist_ok=True)
+            with open(t, "wb") as f:
+                f.write(z.read(n))
+        old = os.path.join(dest, "edge_tts")
+        if os.path.isdir(old):
+            shutil.rmtree(old + ".old", ignore_errors=True)
+            os.rename(old, old + ".old")
+        os.rename(os.path.join(dest, "edge_tts.new"), old)
+        shutil.rmtree(old + ".old", ignore_errors=True)
+        log("edge-tts %s unpacked into %s" % (meta["info"]["version"], dest))
+        return True
+    except Exception as e:
+        log("edge-tts wheel failed: %s" % e)
+        return False
+
 def ensure_edge():
     """edge-tts 7.4.2 or newer (7.3.1 failed 1 request in 4 on the same sentences that 7.4.2 made at once, 7.12.2026)"""
     try:
@@ -219,10 +257,13 @@ def ensure_edge():
         old = True
     if not old:
         return
-    log("edge-tts %s is old or missing: pip install -U edge-tts" % v)
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts"], capture_output=True, text=True, timeout=600)
-    log("pip install -U edge-tts rc=%s %s" % (r.returncode, (r.stderr or "").strip()[-120:]))
-    if r.returncode == 0:
+    log("edge-tts %s is old or missing: the newest wheel from PyPI goes in" % v)
+    ok = edge_wheel()
+    if not ok:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts"], capture_output=True, text=True, timeout=600)
+        log("pip install -U edge-tts rc=%s %s" % (r.returncode, (r.stderr or "").strip()[-120:]))
+        ok = r.returncode == 0
+    if ok:
         while STATE.get("msg") or not Q.empty():
             time.sleep(2)
         log("restarting for the new edge-tts")
@@ -1186,10 +1227,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 j = {}
             bad = [k for k in j if k not in SET or type(j[k]) is not type(SET[k])]
             if j.get("speak_channel") not in (None, "default", "quiet") or j.get("subtitle") not in (None, "shade") \
-                    or j.get("speak_card") not in (None, "auto", "termux") or j.get("prebuffer") not in (None, "all", "stream"):
+                    or j.get("speak_card") not in (None, "auto", "termux") or j.get("prebuffer") not in (None, "flow", "all", "stream"):
                 bad.append("value")
             if bad:
-                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade, speak_card auto|termux, prebuffer all|stream", "bad": bad})
+                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade, speak_card auto|termux, prebuffer flow|all|stream, local_fallback true|false", "bad": bad})
             SET.update(j)
             save_settings()
             if "speak_channel" in j:
