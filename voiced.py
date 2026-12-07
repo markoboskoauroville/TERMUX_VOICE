@@ -166,9 +166,47 @@ def gabrijela_curve(src, dst):
     if not (ff and os.path.exists(CURVE)):
         return False
     r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-i", CURVE, "-lavfi",
-                        "[0:a]aresample=24000,pan=mono|c0=c0[a];[a][1:a]afir=dry=1:wet=1:gtype=none",
+                        # 7.12.2026: the curve takes about 11 dB away (mean -32 dB): loudnorm brings it back to -16 LUFS
+                        "[0:a]aresample=24000,pan=mono|c0=c0[a];[a][1:a]afir=dry=1:wet=1:gtype=none,"
+                        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
                         "-ac", "1", "-ar", "24000", "-b:a", "128k", dst], capture_output=True, timeout=60)
     return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+
+def level(path):
+    """(mean dB, max dB) of a clip, or None without ffmpeg. 7.12.2026: a reading Marko could not hear: every clip is measured"""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    try:
+        e = subprocess.run([ff, "-hide_banner", "-nostats", "-i", path, "-af", "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=30).stderr
+        mean = float(re.search(r"mean_volume: (-?[\d.]+|-inf) dB", e).group(1).replace("-inf", "-200"))
+        mx = float(re.search(r"max_volume: (-?[\d.]+|-inf) dB", e).group(1).replace("-inf", "-200"))
+        return mean, mx
+    except Exception:
+        return None
+
+SILENT_MAX = -35.0      # a clip whose loudest moment is below this is "silent"
+STATE["level"] = None
+
+def media_volume():
+    """(now, max) of the media volume, by termux-volume (Termux:API)"""
+    try:
+        out = subprocess.run([os.path.join(BIN, "termux-volume")], capture_output=True, text=True, timeout=8).stdout
+        m = next(x for x in json.loads(out) if x.get("stream") == "music")
+        return int(m["volume"]), int(m["max_volume"])
+    except Exception:
+        return None
+
+def step_volume(d):
+    v = media_volume()
+    if not v:
+        return None
+    new = max(0, min(v[1], v[0] + d * 2))
+    subprocess.run([os.path.join(BIN, "termux-volume"), "music", str(new)], capture_output=True, timeout=8)
+    log("volume %d -> %d of %d" % (v[0], new, v[1]))
+    KICK.set()
+    return [new, v[1]]
 
 def ensure_ffmpeg():
     if not shutil.which("ffmpeg"):
@@ -199,12 +237,21 @@ def speak(text, lang):
             if fn() and os.path.exists(out) and os.path.getsize(out) > 0:
                 if lang == "hr" and name == "edge-tts":
                     cur = out[:-4] + "_g.mp3"
-                    if gabrijela_curve(out, cur):
+                    lv = level(cur) if gabrijela_curve(out, cur) else None
+                    if lv and lv[1] > SILENT_MAX:
                         os.replace(cur, out)
                         name = "edge-tts Gabrijela + her curve"
                     else:
-                        name = "edge-tts Gabrijela WITHOUT her curve (%s)" % ("no curve file" if not os.path.exists(CURVE) else "no ffmpeg")
-                log("rendered by %s (%d bytes): %s" % (name, os.path.getsize(out), text[:60]))
+                        if lv:
+                            log("SILENT CLIP after Gabrijela's curve (max %.1f dB): the raw Gabrijela speaks instead" % lv[1])
+                        name = "edge-tts Gabrijela WITHOUT her curve (%s)" % ("no curve file" if not os.path.exists(CURVE) else "curve failed or silent")
+                lv = level(out)
+                STATE["level"] = lv
+                if lv and lv[1] <= SILENT_MAX:
+                    log("SILENT CLIP from %s (max %.1f dB, mean %.1f dB), not played: %s" % (name, lv[1], lv[0], text[:60]))
+                    continue
+                log("rendered by %s (%d bytes, mean %s dB, max %s dB): %s" % (name, os.path.getsize(out),
+                    "%.1f" % lv[0] if lv else "?", "%.1f" % lv[1] if lv else "?", text[:60]))
                 return out
         except Exception as e:
             log("%s failed: %s" % (name, e))
@@ -686,7 +733,7 @@ def notifier():
             b = "Speed %.2f\u00d7 \u00b7 queue %d \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), i + 1, len(sents))
             if b != last_b:
                 last_b = b
-                notify("voiced-ctl", "Voice controls", b, [("\u2212 slower", "speeddown"), ("+ faster", "speedup"), ("\u23ed next", "next")],
+                notify("voiced-ctl", "Voice controls", b, [("\U0001f509 quieter", "voldown"), ("\U0001f50a louder", "volup"), ("\u23ed next", "next")],
                        True, "default", None, CHANNELS["ctl"])
             shown = True
         elif shown and Q.empty():
@@ -999,6 +1046,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if STATE["msg"]:
                 STATE["action"] = "skip"
             self.send(200, {"ok": True})
+        elif self.path.startswith("/volup") or self.path.startswith("/voldown"):
+            self.send(200, {"ok": True, "volume": step_volume(1 if self.path.startswith("/volup") else -1)})
         elif self.path.startswith("/speeddown") or self.path.startswith("/speedup"):
             step_speed(1 if self.path.startswith("/speedup") else -1)
             self.send(200, {"ok": True, "speed": STATE["speed"]})
