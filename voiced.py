@@ -342,14 +342,25 @@ def toggle_pause():
 # TTT posts /guard {"on": true, "who": "TTT"} when a take starts, again every 2 s while it records, {"on": false} when it
 # ends; {"who": "other"} = another app on the microphone (TTT watches it). 6 s without a beat = he is not talking (a crashed
 # recorder never holds the voice). 0.8 s after he stops, the reading goes on where it waited. His own pause is never lifted.
-GUARD = {"ttt": 0.0, "other": 0.0, "reader": 0.0, "skip": False}   # reader: TTT's screen reader speaks (stage 3, one voice)
+GUARD = {"ttt": 0.0, "other": 0.0, "reader": 0.0, "remote": 0.0, "remote_from": "", "skip": False}   # reader: TTT's screen reader speaks (stage 3, one voice)
 BEAT, QUIET_AFTER = 6.0, 0.8
 STATE["held"] = False
 
 def guard_talking():
     now = time.time()
-    return (now - GUARD["ttt"] < BEAT or now - GUARD["reader"] < BEAT
+    return (now - GUARD["ttt"] < BEAT or now - GUARD["reader"] < BEAT or now - GUARD["remote"] < BEAT
             or (SET["guard_other_apps"] and now - GUARD["other"] < BEAT))
+
+# THE GUARD ACROSS DEVICES (7.12.2026, Marko dictates on the Nothing while the Mac speaks): "here" = Marko talks into THIS
+# phone (a TTT take, or another app on its microphone). The Mac's voice engine asks GET /guardwait (a long poll, answered the
+# moment "here" changes) and holds the Mac's voice and the other phone; the Mac posts /guard {"who": "remote", "from": "Mac"}
+# while he dictates on the Mac. "remote" and "reader" never count as "here", so a hold is never sent back where it came from.
+HERE = {"seq": 0, "on": False}
+HERE_CV = threading.Condition()
+
+def talking_here():
+    now = time.time()
+    return now - GUARD["ttt"] < BEAT or (SET["guard_other_apps"] and now - GUARD["other"] < BEAT)
 
 def guard_why():
     now = time.time()
@@ -357,6 +368,8 @@ def guard_why():
         return "TTT is recording you"
     if now - GUARD["reader"] < BEAT:
         return "TTT is reading the screen aloud"
+    if now - GUARD["remote"] < BEAT:
+        return "Marko is dictating on the %s" % (GUARD["remote_from"] or "other device")
     if SET["guard_other_apps"] and now - GUARD["other"] < BEAT:
         return "an app is listening to you"
     return ""
@@ -366,6 +379,12 @@ def guard_loop():
     while True:
         time.sleep(0.1)
         try:
+            h = talking_here()
+            if h != HERE["on"]:
+                with HERE_CV:
+                    HERE["on"] = h
+                    HERE["seq"] += 1
+                    HERE_CV.notify_all()
             if guard_talking():
                 free_since = None
                 if not STATE["held"] and not GUARD["skip"]:
@@ -642,6 +661,18 @@ class H(http.server.BaseHTTPRequestHandler):
                             "from": (m["from"] if m else None),
                             "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "signed", "auth": "hmac",
                             "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS, "ttt_card": TTT_CARD["ok"]})
+        elif self.path.startswith("/guardwait"):
+            # the long poll of the guard across devices: answers when "here" changes, or after t seconds (max 25)
+            import urllib.parse
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                since, t = int(q.get("since", ["-1"])[0]), min(25.0, float(q.get("t", ["20"])[0]))
+            except ValueError:
+                since, t = -1, 20.0
+            with HERE_CV:
+                HERE_CV.wait_for(lambda: HERE["seq"] != since, timeout=t)
+                ans = dict(HERE)
+            self.send(200, {"ok": True, "seq": ans["seq"], "on": ans["on"], "why": guard_why() if ans["on"] else "", "device": DEVICE})
         elif self.path.startswith("/log"):
             try:
                 lines = open(LOG).read().splitlines()[-30:]
@@ -698,7 +729,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 j = json.loads(self.rfile.read(n).decode("utf-8", "replace")) if n else {}
             except Exception:
                 j = {}
-            key = {"other": "other", "reader": "reader"}.get(j.get("who"), "ttt")
+            key = {"other": "other", "reader": "reader", "remote": "remote"}.get(j.get("who"), "ttt")
+            if key == "remote":
+                GUARD["remote_from"] = str(j.get("from") or "")[:40]
             GUARD[key] = time.time() if j.get("on") else 0.0
             self.send(200, {"ok": True, "held": STATE["held"], "talking": guard_talking()})
         elif self.path.startswith("/settings"):
