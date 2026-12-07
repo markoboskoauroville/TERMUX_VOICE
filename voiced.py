@@ -182,7 +182,18 @@ def speak(text, lang):
     engines = []
     if lang == "en":
         engines.append(("speechify", lambda: render_speechify(text, out)))
-    engines.append(("edge-tts", lambda: render_edge(text, lang, out)))
+    def edge_retry():
+        # Edge refuses some requests when several sentences are made at once ("No audio was received", 7.12.2026):
+        # try again, up to 4 times, a little later each time, so no sentence is ever dropped from a reading
+        for n in range(4):
+            try:
+                return render_edge(text, lang, out)
+            except Exception as e:
+                if n == 3:
+                    raise
+                log("edge-tts try %d failed (%s), again" % (n + 1, str(e).strip().splitlines()[-1][:60] if str(e).strip() else e))
+                time.sleep(0.6 * (n + 1))
+    engines.append(("edge-tts", edge_retry))
     for name, fn in engines:
         try:
             if fn() and os.path.exists(out) and os.path.getsize(out) > 0:
@@ -480,7 +491,7 @@ def play_sentence(path):
     return None
 
 # 7.12.2026 (Marko: "please generate the whole audio and then play it, not piece by piece"): prebuffer "all" (default) makes
-# EVERY sentence first (3 at a time; the card says "preparing i of n"), then ONE mpv plays them as a gapless playlist, so the
+# EVERY sentence first (2 at a time; the card says "preparing i of n"), then ONE mpv plays them as a gapless playlist, so the
 # reading is one unbroken voice. The card still follows the sentence (mpv playlist-pos), pause/guard pause the one process at
 # the exact place, speed is live. "stream" = the old way (each sentence made while the one before plays).
 def play_all(files, on_index):
@@ -552,7 +563,7 @@ def run_all(item, frm):
         done[0] += 1
         STATE["msg"]["preparing"] = done[0]
         KICK.set()
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(2) as ex:
         list(ex.map(one, range(len(sents))))
     STATE["msg"]["preparing"] = None
     keep = [(t, f) for t, f in zip(sents, files) if f]
