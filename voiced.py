@@ -173,7 +173,8 @@ def edge_loop():
 def edge_once(text, lang, out):
     import asyncio, edge_tts
     async def go():
-        await asyncio.wait_for(edge_tts.Communicate(text, VOICES.get(lang, VOICES["en"]), connect_timeout=4).save(out), EDGE_TRY)
+        await asyncio.wait_for(edge_tts.Communicate(text, VOICES.get(lang, VOICES["en"]), connect_timeout=4).save(out),
+                               EDGE_TRY + len(text) * 0.02)
     return asyncio.run_coroutine_threadsafe(go(), edge_loop())
 
 def render_edge(text, lang, out, deadline=15.0):
@@ -187,7 +188,7 @@ def render_edge(text, lang, out, deadline=15.0):
     start()
     try:
         while futs and time.time() - t0 < deadline:
-            done, _ = cf.wait(list(futs), timeout=HEDGE, return_when=cf.FIRST_COMPLETED)
+            done, _ = cf.wait(list(futs), timeout=HEDGE + len(text) * 0.01, return_when=cf.FIRST_COMPLETED)
             for f in done:
                 o = futs.pop(f)
                 e = f.exception()
@@ -854,9 +855,25 @@ def mpv_idle():
     except Exception:
         return False
 
+def flow_pieces(text):
+    """sentence 1 alone (the first sound comes fast), then pieces of 2, 3, 4 sentences (at most about 350 characters):
+    fewer Edge requests for a long text (each request is a new connection Edge may answer slowly), and each piece is
+    made while the one before plays, so the making keeps ahead of the voice (18 sentences, 7.12.2026: one request per
+    sentence fell behind by 28 s in all when Edge was slow)"""
+    ss, out, i, size = split_sentences(text), [], 0, 1
+    while i < len(ss):
+        part = [ss[i]]
+        i += 1
+        while i < len(ss) and len(part) < size and len(" ".join(part)) + len(ss[i]) < 350:
+            part.append(ss[i])
+            i += 1
+        out.append(" ".join(part))
+        size = min(4, size + 1)
+    return out
+
 def run_flow(item, frm):
     import concurrent.futures as cf
-    sents = split_sentences(item["text"])
+    sents = flow_pieces(item["text"])
     files = [None] * len(sents)
     evs = [threading.Event() for _ in sents]
     t_in = item.get("t") or time.time()
