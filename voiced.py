@@ -184,7 +184,7 @@ KICK = threading.Event()
 # 7.12.2026: speak_channel "default" (the card is in the normal shade, on the lock screen; Android may ring once when a
 # reading begins) or "quiet" (a silent channel); guard_other_apps: any other app on the microphone holds the voice too;
 # subtitle: "shade" only (Marko's rule of 15.11.2026; "screen" = design option B, not built)
-SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade"}
+SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto"}
 
 def load_settings():
     try:
@@ -206,6 +206,36 @@ def save_settings():
         json.dump(d, open(SETTINGS, "w"))
     except Exception:
         pass
+
+# ---- the subtitle card in TTT (7.12.2026) ----
+# A Termux:API card either rings once per reading (normal channel) or sinks silent and folded to the bottom (low channel):
+# Termux:API cannot make a channel with no sound. TTT (the keyboard, always on the phone) posts the card for us on its own
+# silent, normal-importance channel, with the words on the lock screen. speak_card "auto" = TTT when it answers (result 1),
+# else the Termux:API card; "termux" = always the Termux:API card.
+TTT_RCV = "com.mantraproductions.tttlight/dev.patrickgold.florisboard.dictate.VoiceCardReceiver"
+TTT_CARD = {"ok": None, "retry": 0.0, "shown": False}
+
+def ttt_card(title=None, sentence=None, state=None, paused=False, clear=False):
+    """True when TTT showed (or cleared) the card"""
+    if SET["speak_card"] != "auto" or (TTT_CARD["ok"] is False and time.time() < TTT_CARD["retry"]):
+        return False
+    am = os.path.join(BIN, "am")
+    if not os.path.exists(am):
+        return False
+    cmd = [am, "broadcast", "-n", TTT_RCV, "-a", "dev.ttt.voice.CLEAR" if clear else "dev.ttt.voice.CARD"]
+    if not clear:
+        cmd += ["--es", "t", title, "--es", "s", sentence, "--es", "st", state, "--ez", "p", "true" if paused else "false"]
+    try:
+        out = subprocess.run(["timeout", "-k", "2", "10"] + cmd, capture_output=True, text=True, timeout=12).stdout
+    except Exception as e:
+        out = str(e)
+    ok = "result=1" in out
+    if not ok and not clear:
+        TTT_CARD.update({"ok": False, "retry": time.time() + 300})
+        log("TTT card not shown (%s): the Termux:API card for 5 min" % out.strip()[-80:])
+    elif ok:
+        TTT_CARD["ok"] = True
+    return ok
 
 # ---- own notification channels (7.12.2026) ----
 # Termux:API re-creates its ONE channel "termux-notification" on every post with that post's --priority, and Android lets an
@@ -470,7 +500,10 @@ def notifier():
             a = ("\U0001f50a %s \u00b7 from %s" % (DEVICE, m["from"]), sents[i][:600] + "\n" + state, eff_paused())
             if a != last_a:
                 last_a = a
-                notify("voiced", a[0], a[1], [("\u25b6 play" if eff_paused() else "\u23f8 pause", "pause"), ("\u23f9 stop", "stop"),
+                if ttt_card(a[0], sents[i][:600], state, eff_paused()):
+                    TTT_CARD["shown"] = True
+                else:
+                    notify("voiced", a[0], a[1], [("\u25b6 play" if eff_paused() else "\u23f8 pause", "pause"), ("\u23f9 stop", "stop"),
                        ("\u21bb restart", "restart")], True, "default", None, CHANNELS["speak"])
             b = "Speed %.2f\u00d7 \u00b7 queue %d \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), i + 1, len(sents))
             if b != last_b:
@@ -481,6 +514,9 @@ def notifier():
         elif shown and Q.empty():
             shown = False
             last_a = last_b = None
+            if TTT_CARD["shown"]:
+                ttt_card(clear=True)
+                TTT_CARD["shown"] = False
             unnotify("voiced")
             unnotify("voiced-ctl")
 
@@ -570,7 +606,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
                             "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "token",
-                            "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS})
+                            "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS, "ttt_card": TTT_CARD["ok"]})
         elif self.path.startswith("/log"):
             try:
                 lines = open(LOG).read().splitlines()[-30:]
@@ -626,7 +662,8 @@ class H(http.server.BaseHTTPRequestHandler):
             except Exception:
                 j = {}
             bad = [k for k in j if k not in SET or type(j[k]) is not type(SET[k])]
-            if j.get("speak_channel") not in (None, "default", "quiet") or j.get("subtitle") not in (None, "shade"):
+            if j.get("speak_channel") not in (None, "default", "quiet") or j.get("subtitle") not in (None, "shade") \
+                    or j.get("speak_card") not in (None, "auto", "termux"):
                 bad.append("value")
             if bad:
                 return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade", "bad": bad})
