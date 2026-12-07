@@ -213,29 +213,41 @@ def save_settings():
 # silent, normal-importance channel, with the words on the lock screen. speak_card "auto" = TTT when it answers (result 1),
 # else the Termux:API card; "termux" = always the Termux:API card.
 TTT_RCV = "com.mantraproductions.tttlight/dev.patrickgold.florisboard.dictate.VoiceCardReceiver"
-TTT_CARD = {"ok": None, "retry": 0.0, "shown": False}
+TTT_CARD = {"ok": None, "retry": 0.0, "shown": False, "sent": 0.0, "ack": 0.0, "ack_ok": False}
 
 def ttt_card(title=None, sentence=None, state=None, paused=False, clear=False):
-    """True when TTT showed (or cleared) the card"""
-    if SET["speak_card"] != "auto" or (TTT_CARD["ok"] is False and time.time() < TTT_CARD["retry"]):
+    """True when TTT shows (or clears) the card. Termux's `am` never waits for a broadcast result, so TTT answers with
+    POST /cardack {"ok": bool}: waited for the first time (2.5 s), afterwards checked against the previous card."""
+    now = time.time()
+    if SET["speak_card"] != "auto" or (TTT_CARD["ok"] is False and now < TTT_CARD["retry"]):
         return False
     am = os.path.join(BIN, "am")
     if not os.path.exists(am):
         return False
+    if TTT_CARD["ok"] and TTT_CARD["sent"] and TTT_CARD["ack"] < TTT_CARD["sent"] and now - TTT_CARD["sent"] > 3:
+        TTT_CARD["ok"] = None                     # the last card was never answered: ask again and wait
     cmd = [am, "broadcast", "-n", TTT_RCV, "-a", "dev.ttt.voice.CLEAR" if clear else "dev.ttt.voice.CARD"]
     if not clear:
         cmd += ["--es", "t", title, "--es", "s", sentence, "--es", "st", state, "--ez", "p", "true" if paused else "false"]
+    sent = time.time()
     try:
-        out = subprocess.run(["timeout", "-k", "2", "10"] + cmd, capture_output=True, text=True, timeout=12).stdout
+        subprocess.run(["timeout", "-k", "2", "10"] + cmd, capture_output=True, text=True, timeout=12)
     except Exception as e:
-        out = str(e)
-    ok = "result=1" in out
-    if not ok and not clear:
-        TTT_CARD.update({"ok": False, "retry": time.time() + 300})
-        log("TTT card not shown (%s): the Termux:API card for 5 min" % out.strip()[-80:])
-    elif ok:
+        log("am broadcast: %s" % e)
+    if clear:
+        return True
+    TTT_CARD["sent"] = sent
+    if TTT_CARD["ok"] is not True:
+        while time.time() < sent + 2.5 and TTT_CARD["ack"] < sent:
+            time.sleep(0.05)
+        ok = TTT_CARD["ack"] >= sent and TTT_CARD["ack_ok"]
+        if not ok:
+            TTT_CARD.update({"ok": False, "retry": time.time() + 300})
+            log("TTT card not shown (no answer, or TTT notifications off): the Termux:API card for 5 min")
+            return False
         TTT_CARD["ok"] = True
-    return ok
+        log("TTT card shown")
+    return True
 
 # ---- own notification channels (7.12.2026) ----
 # Termux:API re-creates its ONE channel "termux-notification" on every post with that post's --priority, and Android lets an
@@ -646,6 +658,17 @@ class H(http.server.BaseHTTPRequestHandler):
             Q.put({"kind": "say", "text": text, "lang": "hr" if lang == "hr" else "en", "from": frm})
             log("say queued [%s] from %s: %s" % (lang, frm, text[:60]))
             self.send(200, {"ok": True, "queued": Q.qsize()})
+        elif self.path.startswith("/cardack"):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                j = json.loads(self.rfile.read(n).decode("utf-8", "replace")) if n else {}
+            except Exception:
+                j = {}
+            TTT_CARD["ack_ok"] = bool(j.get("ok"))
+            TTT_CARD["ack"] = time.time()
+            if not TTT_CARD["ack_ok"]:
+                TTT_CARD.update({"ok": False, "retry": time.time() + 300})
+            self.send(200, {"ok": True})
         elif self.path.startswith("/guard"):
             n = int(self.headers.get("Content-Length") or 0)
             try:
