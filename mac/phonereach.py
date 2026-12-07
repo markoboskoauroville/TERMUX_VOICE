@@ -11,7 +11,7 @@ Second is Tailscale. If not available, then debugging. It's a priority list."
     phonereach close nothing|pixel    take the LAN token away (the phone answers only adb and Tailscale again)
 
 Routes, in this order, each with a short timeout:
-  1. lan        http://<phone's Wi-Fi address>:8840 with the header X-Voice-Token. The address is learnt from the
+  1. lan        http://<phone's Wi-Fi address>:8840, every request signed (HMAC, see sign()). The address is learnt from the
                 daemon's /health ("lan") and from `adb shell ip -4 addr show wlan0`, never hard-coded.
   2. tailscale  http://<Tailscale address>:8840 (only while this Mac's Tailscale is Running)
   3. adb        `adb forward tcp:1884x tcp:8840` on the phone's adb serial (USB or adb over Wi-Fi), http://127.0.0.1:1884x
@@ -19,11 +19,12 @@ The last working route is remembered (~/.cache/phonereach/state.json); when it i
 again at most once a minute, so a phone climbs back to Wi-Fi by itself. Every answer is checked to come from the right
 phone (the "device" name in /health), so a stale forward or a reused LAN address never speaks on the wrong phone.
 
-Security: the daemon trusts only loopback (adb forward) and Tailscale; a LAN caller needs the token. The token lives in
+Security: the daemon trusts only loopback (adb forward) and Tailscale; a LAN caller must sign with the token (HMAC of
+time, method, path and body; 60 s, once), so the token itself never crosses the Wi-Fi. The token lives in
 ~/.config/voiced/token (chmod 600) on the Mac and ~/.voiced/token on each phone; it is sent only over adb or Tailscale,
 never printed, never in a repository.
 """
-import json, os, secrets, subprocess, sys, time, urllib.request
+import hashlib, hmac, json, os, secrets, subprocess, sys, time, urllib.request
 
 HOME = os.path.expanduser("~")
 ADB = HOME + "/Library/Android/sdk/platform-tools/adb"
@@ -68,11 +69,20 @@ def save(s):
     json.dump(s, open(STATEF, "w"), indent=1)
 
 
+def sign(tok, method, path, body):
+    """stage 3 (7.12.2026): the token never travels. X-Voice-Ts + X-Voice-Sig = HMAC-SHA256(token, ts\nMETHOD\npath\nbody),
+    good for 60 s and only once on the phone (voiced signed_ok)."""
+    ts = int(time.time())
+    sig = hmac.new(tok.encode(), b"%d\n%s\n%s\n" % (ts, method.encode(), path.encode()) + (body or b""), hashlib.sha256).hexdigest()
+    return {"X-Voice-Ts": str(ts), "X-Voice-Sig": sig}
+
+
 def http(base, path, data=None, timeout=1.5, tok=None):
     h = {"Content-Type": "application/json"} if data is not None else {}
+    method = "POST" if data is not None else "GET"
     if tok:
-        h["X-Voice-Token"] = tok
-    req = urllib.request.Request(base + path, data, h, method="POST" if data is not None else "GET")
+        h.update(sign(tok, method, path, data))
+    req = urllib.request.Request(base + path, data, h, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read() or b"{}")
 

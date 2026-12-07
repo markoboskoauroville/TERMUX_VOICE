@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """voiced: tiny voice daemon for Termux. Plays audio POSTed from the Mac. Stdlib only."""
-import base64, hmac, re, stat, http.server, ipaddress, json, os, queue, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
+import base64, hashlib, hmac, io, re, stat, http.server, ipaddress, json, os, queue, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
 
 PORT = 8840
 HOME = os.path.expanduser("~")
@@ -342,18 +342,21 @@ def toggle_pause():
 # TTT posts /guard {"on": true, "who": "TTT"} when a take starts, again every 2 s while it records, {"on": false} when it
 # ends; {"who": "other"} = another app on the microphone (TTT watches it). 6 s without a beat = he is not talking (a crashed
 # recorder never holds the voice). 0.8 s after he stops, the reading goes on where it waited. His own pause is never lifted.
-GUARD = {"ttt": 0.0, "other": 0.0, "skip": False}
+GUARD = {"ttt": 0.0, "other": 0.0, "reader": 0.0, "skip": False}   # reader: TTT's screen reader speaks (stage 3, one voice)
 BEAT, QUIET_AFTER = 6.0, 0.8
 STATE["held"] = False
 
 def guard_talking():
     now = time.time()
-    return now - GUARD["ttt"] < BEAT or (SET["guard_other_apps"] and now - GUARD["other"] < BEAT)
+    return (now - GUARD["ttt"] < BEAT or now - GUARD["reader"] < BEAT
+            or (SET["guard_other_apps"] and now - GUARD["other"] < BEAT))
 
 def guard_why():
     now = time.time()
     if now - GUARD["ttt"] < BEAT:
         return "TTT is recording you"
+    if now - GUARD["reader"] < BEAT:
+        return "TTT is reading the screen aloud"
     if SET["guard_other_apps"] and now - GUARD["other"] < BEAT:
         return "an app is listening to you"
     return ""
@@ -563,17 +566,31 @@ def trusted(ip):
     except Exception:
         return False
 
-def token_ok(given):
-    """7.12.2026 (Marko: "the most important connection is local network, Wi-Fi"): a LAN caller must send
-    X-Voice-Token equal to ~/.voiced/token (set by the Mac over a trusted route, POST /token). No token file = LAN closed."""
+# 7.12.2026 stage 1 accepted the plain header X-Voice-Token from Wi-Fi callers; stage 3 (same day) replaced it with the
+# signature below, so the token itself never crosses the Wi-Fi.
+SKEW, SEEN = 60, {}
+
+def signed_ok(method, path, ts, sig, body):
+    """stage 3 (7.12.2026): a Wi-Fi caller SIGNS instead of sending the token: X-Voice-Ts (unix seconds) and
+    X-Voice-Sig = hex HMAC-SHA256(token, ts \n METHOD \n path \n body). The token never travels; a signature is good for
+    60 s and only once (a replay is refused), and it covers the body, so a captured request cannot be changed or repeated."""
     try:
         want = open(TOKENF).read().strip()
-    except OSError:
+        t = int(ts)
+    except (OSError, TypeError, ValueError):
         return False
-    return bool(given) and len(want) >= 32 and hmac.compare_digest(given.strip(), want)
-
-def allowed(ip, given=None):
-    return trusted(ip) or token_ok(given)
+    now = time.time()
+    if len(want) < 32 or not sig or abs(now - t) > SKEW:
+        return False
+    mac = hmac.new(want.encode(), b"%d\n%s\n%s\n" % (t, method.encode(), path.encode()) + body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(mac, sig.strip().lower()):
+        return False
+    for k in [k for k, v in SEEN.items() if now - v > 2 * SKEW]:
+        SEEN.pop(k, None)
+    if sig in SEEN:
+        return False
+    SEEN[sig] = now
+    return True
 
 def lan_ip():
     """the phone's own address on the local network (no packet is sent: a UDP connect only picks the route)"""
@@ -599,7 +616,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b)
     def guard(self):
         ip = self.client_address[0]
-        if not allowed(ip, self.headers.get("X-Voice-Token")):
+        ok = trusted(ip)
+        if not ok and self.headers.get("X-Voice-Sig"):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n else b""
+            self.rfile = io.BytesIO(body)            # the handlers read the body as before
+            ok = signed_ok(self.command, self.path, self.headers.get("X-Voice-Ts"), self.headers.get("X-Voice-Sig"), body)
+        if not ok:
             n = FAILS.get(ip, 0) + 1
             FAILS[ip] = n
             if n <= 5 or n % 100 == 0:
@@ -617,7 +640,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")),
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
-                            "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "token",
+                            "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "signed", "auth": "hmac",
                             "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS, "ttt_card": TTT_CARD["ok"]})
         elif self.path.startswith("/log"):
             try:
@@ -675,7 +698,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 j = json.loads(self.rfile.read(n).decode("utf-8", "replace")) if n else {}
             except Exception:
                 j = {}
-            key = "other" if j.get("who") == "other" else "ttt"
+            key = {"other": "other", "reader": "reader"}.get(j.get("who"), "ttt")
             GUARD[key] = time.time() if j.get("on") else 0.0
             self.send(200, {"ok": True, "held": STATE["held"], "talking": guard_talking()})
         elif self.path.startswith("/settings"):
