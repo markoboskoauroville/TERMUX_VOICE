@@ -91,7 +91,7 @@ def ensure_scripts():
     except Exception as e:
         log("ensure_scripts: %s" % e)
 
-def notify(nid, title, content, buttons=None, ongoing=True, priority="high", group=None):
+def notify(nid, title, content, buttons=None, ongoing=True, priority="default", group=None, channel=None):
     exe = shutil.which("termux-notification")
     if not exe:
         return
@@ -99,6 +99,8 @@ def notify(nid, title, content, buttons=None, ongoing=True, priority="high", gro
     if ongoing:
         cmd.append("--ongoing")
     cmd += ["--group", group or nid]
+    if channel:
+        cmd += ["--channel", channel]
     for i, (label, path) in enumerate((buttons or [])[:3], 1):
         cmd += ["--button%d" % i, label, "--button%d-action" % i, "%s -s -XPOST http://127.0.0.1:%d/%s" % (CURL, PORT, path)]
     try:
@@ -179,20 +181,56 @@ SOCK = os.path.join(TMP, "voiced-mpv.sock")
 STATE.update({"speed": 1.0, "action": None, "proc": None, "engine": None, "msg": None, "lastitem": None, "idle": True})
 KICK = threading.Event()
 
+# 7.12.2026: speak_channel "default" (the card is in the normal shade, on the lock screen; Android may ring once when a
+# reading begins) or "quiet" (a silent channel); guard_other_apps: any other app on the microphone holds the voice too;
+# subtitle: "shade" only (Marko's rule of 15.11.2026; "screen" = design option B, not built)
+SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade"}
+
 def load_settings():
     try:
-        v = float(json.load(open(SETTINGS)).get("speed", 1.0))
+        j = json.load(open(SETTINGS))
+        v = float(j.get("speed", 1.0))
         if 0.5 <= v <= 3.0:
             STATE["speed"] = v
+        for k in SET:
+            if k in j and type(j[k]) is type(SET[k]):
+                SET[k] = j[k]
     except Exception:
         pass
 
 def save_settings():
     try:
         os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
-        json.dump({"speed": STATE["speed"]}, open(SETTINGS, "w"))
+        d = dict(SET)
+        d["speed"] = STATE["speed"]
+        json.dump(d, open(SETTINGS, "w"))
     except Exception:
         pass
+
+# ---- own notification channels (7.12.2026) ----
+# Termux:API re-creates its ONE channel "termux-notification" on every post with that post's --priority, and Android lets an
+# app lower, never raise, its channel: the old "--priority low" controls card had sunk the speaking card to LOW (silent,
+# folded, hidden on the lock screen) on both phones. Each card now has its own channel, made once.
+CHANNELS = {"speak": None, "ctl": None}
+
+def speak_channel_id():
+    return "voiced-speak" if SET["speak_channel"] == "default" else "voiced-speak-quiet"
+
+def ensure_channels():
+    exe = os.path.join(PREFIX, "libexec", "termux-api")
+    if not os.path.exists(exe):
+        return
+    for key, cid, name, pr in (("speak", speak_channel_id(), "Voice speaking (subtitle)" if SET["speak_channel"] == "default" else "Voice speaking (subtitle, silent)",
+                                "default" if SET["speak_channel"] == "default" else "low"),
+                               ("ctl", "voiced-ctl", "Voice controls", "low")):
+        try:
+            r = subprocess.run(["timeout", "-k", "3", "20", exe, "NotificationChannel", "--es", "id", cid, "--es", "name", name,
+                                "--es", "priority", pr], capture_output=True, text=True, timeout=25)
+            CHANNELS[key] = cid if r.returncode == 0 else None
+            log("channel %s (%s): %s" % (cid, pr, (r.stdout or r.stderr).strip()[:80]))
+        except Exception as e:
+            CHANNELS[key] = None
+            log("channel %s failed: %s" % (cid, e))
 
 def mpv_ipc(*cmd):
     s = socket.socket(socket.AF_UNIX)
@@ -229,20 +267,75 @@ def step_speed(direction):
         nxt = next((x for x in reversed(SPEEDS) if x < cur - 0.001), SPEEDS[0])
     set_speed(nxt)
 
-def toggle_pause():
+def eff_paused():
+    """silent now: Marko paused it (the card's button), or the talk guard holds it while he dictates"""
+    return STATE["paused"] or STATE["held"]
+
+def apply_pause():
     import signal
-    STATE["paused"] = not STATE["paused"]
     p = proc_alive()
     if p:
         try:
             if STATE["engine"] == "mpv":
-                mpv_ipc("set_property", "pause", STATE["paused"])
+                mpv_ipc("set_property", "pause", eff_paused())
             else:
-                os.kill(p.pid, signal.SIGSTOP if STATE["paused"] else signal.SIGCONT)
+                os.kill(p.pid, signal.SIGSTOP if eff_paused() else signal.SIGCONT)
         except Exception as e:
             log("pause failed: %s" % e)
-    log("paused" if STATE["paused"] else "resumed")
     KICK.set()
+
+def toggle_pause():
+    if STATE["held"] and not STATE["paused"]:
+        # ▶ pressed while the guard holds (Mac: "PLAY pressed by hand"): this reading plays although he is talking
+        STATE["held"] = False
+        GUARD["skip"] = True
+        log("guard: play pressed by hand (%s), this reading plays" % guard_why())
+    else:
+        STATE["paused"] = not STATE["paused"]
+        log("paused" if STATE["paused"] else "resumed")
+    apply_pause()
+
+# ---- the talk guard (7.12.2026), the same behaviour as the Mac's MicGuard (MANTRA_VOICE voiced.py) ----
+# Marko: "When I talk, the transcription is paused, what you are talking. When I stop transcription, the talking continues."
+# TTT posts /guard {"on": true, "who": "TTT"} when a take starts, again every 2 s while it records, {"on": false} when it
+# ends; {"who": "other"} = another app on the microphone (TTT watches it). 6 s without a beat = he is not talking (a crashed
+# recorder never holds the voice). 0.8 s after he stops, the reading goes on where it waited. His own pause is never lifted.
+GUARD = {"ttt": 0.0, "other": 0.0, "skip": False}
+BEAT, QUIET_AFTER = 6.0, 0.8
+STATE["held"] = False
+
+def guard_talking():
+    now = time.time()
+    return now - GUARD["ttt"] < BEAT or (SET["guard_other_apps"] and now - GUARD["other"] < BEAT)
+
+def guard_why():
+    now = time.time()
+    if now - GUARD["ttt"] < BEAT:
+        return "TTT is recording you"
+    if SET["guard_other_apps"] and now - GUARD["other"] < BEAT:
+        return "an app is listening to you"
+    return ""
+
+def guard_loop():
+    free_since = None
+    while True:
+        time.sleep(0.1)
+        try:
+            if guard_talking():
+                free_since = None
+                if not STATE["held"] and not GUARD["skip"]:
+                    STATE["held"] = True
+                    log("guard: Marko talks (%s), the reading waits" % guard_why())
+                    apply_pause()
+            else:
+                free_since = free_since or time.time()
+                GUARD["skip"] = False
+                if STATE["held"] and time.time() - free_since >= QUIET_AFTER:
+                    STATE["held"] = False
+                    log("guard: Marko stopped, the reading goes on")
+                    apply_pause()
+        except Exception as e:
+            log("guard: %s" % e)
 
 def split_sentences(text):
     return [x for x in re.split(r"(?<=[.!?])\s+", text.strip()) if x] or [text]
@@ -257,7 +350,7 @@ def play_sentence(path):
         except OSError:
             pass
         cmd = [mpv, "--no-video", "--really-quiet", "--no-terminal", "--speed=%s" % STATE["speed"],
-               "--input-ipc-server=" + SOCK] + (["--pause"] if STATE["paused"] else []) + [path]
+               "--input-ipc-server=" + SOCK] + (["--pause"] if eff_paused() else []) + [path]
         STATE["engine"] = "mpv"
     else:
         cmd = player(path)
@@ -269,8 +362,10 @@ def play_sentence(path):
     errf = os.path.join(TMP, "voiced-player.err")
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(errf, "w"))
     STATE["proc"] = p
-    if STATE["paused"] and STATE["engine"] != "mpv":
+    if eff_paused() and STATE["engine"] != "mpv":
         os.kill(p.pid, signal.SIGSTOP)
+    elif STATE["engine"] == "mpv" and eff_paused() != bool("--pause" in cmd):
+        threading.Timer(0.3, apply_pause).start()     # the guard changed while mpv was starting
     while p.poll() is None:
         act = STATE["action"]
         if act:
@@ -354,27 +449,38 @@ def worker():
         KICK.set()
 
 def notifier():
-    last_b = None
+    """one thread posts the NEWEST state only (no older sentence landing after a newer one); the speaking card carries the
+    current sentence alone, in big text (a newline makes Termux:API use BigTextStyle), so it reads whole in the shade"""
+    last_a = last_b = None
     shown = False
     while True:
         KICK.wait()
         KICK.clear()
         time.sleep(0.15)
+        KICK.clear()
         m = STATE["msg"]
-        if m or STATE["paused"] and m:
+        if m:
             sents, i = m["sents"], m["idx"]
-            content = sents[i] + (("\n\u25b8 " + sents[i + 1]) if i + 1 < len(sents) else "")
-            threading.Thread(target=notify, args=("voiced", "\U0001f50a %s \u00b7 from %s" % (DEVICE, m["from"]), content[:400],
-                [("\u25b6 resume" if STATE["paused"] else "\u23f8 pause", "pause"), ("\u23f9 stop", "stop"), ("\u21bb restart", "restart")]), daemon=True).start()
-            b = "Speed %.2f\u00d7 \u00b7 queue %d%s \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), " \u00b7 paused" if STATE["paused"] else "", i + 1, len(sents))
+            if STATE["held"]:
+                state = "\u23f8 waiting: %s" % guard_why()
+            elif STATE["paused"]:
+                state = "\u23f8 paused"
+            else:
+                state = "sentence %d of %d" % (i + 1, len(sents))
+            a = ("\U0001f50a %s \u00b7 from %s" % (DEVICE, m["from"]), sents[i][:600] + "\n" + state, eff_paused())
+            if a != last_a:
+                last_a = a
+                notify("voiced", a[0], a[1], [("\u25b6 play" if eff_paused() else "\u23f8 pause", "pause"), ("\u23f9 stop", "stop"),
+                       ("\u21bb restart", "restart")], True, "default", None, CHANNELS["speak"])
+            b = "Speed %.2f\u00d7 \u00b7 queue %d \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), i + 1, len(sents))
             if b != last_b:
                 last_b = b
-                threading.Thread(target=notify, args=("voiced-ctl", "Voice controls", b,
-                    [("\u2212 slower", "speeddown"), ("+ faster", "speedup"), ("\u23ed next", "next")], True, "low"), daemon=True).start()
+                notify("voiced-ctl", "Voice controls", b, [("\u2212 slower", "speeddown"), ("+ faster", "speedup"), ("\u23ed next", "next")],
+                       True, "default", None, CHANNELS["ctl"])
             shown = True
         elif shown and Q.empty():
             shown = False
-            last_b = None
+            last_a = last_b = None
             unnotify("voiced")
             unnotify("voiced-ctl")
 
@@ -463,7 +569,8 @@ class H(http.server.BaseHTTPRequestHandler):
                             "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")),
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
-                            "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "token"})
+                            "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "token",
+                            "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS})
         elif self.path.startswith("/log"):
             try:
                 lines = open(LOG).read().splitlines()[-30:]
@@ -503,6 +610,31 @@ class H(http.server.BaseHTTPRequestHandler):
             Q.put({"kind": "say", "text": text, "lang": "hr" if lang == "hr" else "en", "from": frm})
             log("say queued [%s] from %s: %s" % (lang, frm, text[:60]))
             self.send(200, {"ok": True, "queued": Q.qsize()})
+        elif self.path.startswith("/guard"):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                j = json.loads(self.rfile.read(n).decode("utf-8", "replace")) if n else {}
+            except Exception:
+                j = {}
+            key = "other" if j.get("who") == "other" else "ttt"
+            GUARD[key] = time.time() if j.get("on") else 0.0
+            self.send(200, {"ok": True, "held": STATE["held"], "talking": guard_talking()})
+        elif self.path.startswith("/settings"):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                j = json.loads(self.rfile.read(n).decode("utf-8", "replace")) if n else {}
+            except Exception:
+                j = {}
+            bad = [k for k in j if k not in SET or type(j[k]) is not type(SET[k])]
+            if j.get("speak_channel") not in (None, "default", "quiet") or j.get("subtitle") not in (None, "shade"):
+                bad.append("value")
+            if bad:
+                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade", "bad": bad})
+            SET.update(j)
+            save_settings()
+            if "speak_channel" in j:
+                threading.Thread(target=ensure_channels, daemon=True).start()
+            self.send(200, {"ok": True, "settings": SET})
         elif self.path.startswith("/token"):
             # the LAN token: only over a trusted route (adb forward or Tailscale), never from the Wi-Fi itself
             if not trusted(self.client_address[0]):
@@ -574,7 +706,7 @@ class H(http.server.BaseHTTPRequestHandler):
             who, frm = str(j.get("device") or "another device")[:40], str(j.get("from") or "unknown")[:60]
             log("now: %s speaking (from %s)" % (who, frm))
             def small():
-                notify("voiced-other", "%s speaking" % who, "from %s" % frm, False, False)
+                notify("voiced-other", "%s speaking" % who, "from %s" % frm, None, False, "default", None, CHANNELS["ctl"])
                 time.sleep(10)
                 unnotify("voiced-other")
             threading.Thread(target=small, daemon=True).start()
@@ -638,7 +770,9 @@ if __name__ == "__main__":
     ensure_scripts()
     load_settings()
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=ensure_channels, daemon=True).start()
     threading.Thread(target=notifier, daemon=True).start()
+    threading.Thread(target=guard_loop, daemon=True).start()
     threading.Thread(target=ensure_mpv, daemon=True).start()
     try:
         srv = S(("0.0.0.0", PORT), H)
