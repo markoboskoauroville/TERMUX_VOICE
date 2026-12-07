@@ -156,6 +156,26 @@ def render_edge(text, lang, out):
         raise RuntimeError(r.stderr.decode()[-200:])
     return True
 
+# 7.12.2026 (Marko: "Gabrijela should be the voice"): Croatian = Edge hr-HR-GabrijelaNeural through HER CURVE, the same as the
+# Mac's Edge path (langsay eq(): the FIR built against Speechify, ffmpeg afir, 128k mp3 24 kHz mono). The curve file is sent by
+# the Mac (POST /curve, trusted or signed); without it or without ffmpeg the raw Edge Gabrijela speaks and the log says so.
+CURVE = os.path.join(HOME, ".voiced", "gabrijela.match.wav")
+
+def gabrijela_curve(src, dst):
+    ff = shutil.which("ffmpeg")
+    if not (ff and os.path.exists(CURVE)):
+        return False
+    r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-i", CURVE, "-lavfi",
+                        "[0:a]aresample=24000,pan=mono|c0=c0[a];[a][1:a]afir=dry=1:wet=1:gtype=none",
+                        "-ac", "1", "-ar", "24000", "-b:a", "128k", dst], capture_output=True, timeout=60)
+    return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+
+def ensure_ffmpeg():
+    if not shutil.which("ffmpeg"):
+        log("ffmpeg missing (Gabrijela's curve): pkg install -y ffmpeg")
+        r = subprocess.run(["pkg", "install", "-y", "ffmpeg"], capture_output=True, text=True)
+        log("pkg install ffmpeg rc=%s, ffmpeg: %s" % (r.returncode, bool(shutil.which("ffmpeg"))))
+
 def speak(text, lang):
     os.makedirs(TMP, exist_ok=True)
     out = os.path.join(TMP, "say_%d.mp3" % int(time.time() * 1000))
@@ -166,6 +186,13 @@ def speak(text, lang):
     for name, fn in engines:
         try:
             if fn() and os.path.exists(out) and os.path.getsize(out) > 0:
+                if lang == "hr" and name == "edge-tts":
+                    cur = out[:-4] + "_g.mp3"
+                    if gabrijela_curve(out, cur):
+                        os.replace(cur, out)
+                        name = "edge-tts Gabrijela + her curve"
+                    else:
+                        name = "edge-tts Gabrijela WITHOUT her curve (%s)" % ("no curve file" if not os.path.exists(CURVE) else "no ffmpeg")
                 log("rendered by %s (%d bytes): %s" % (name, os.path.getsize(out), text[:60]))
                 return out
         except Exception as e:
@@ -184,7 +211,7 @@ KICK = threading.Event()
 # 7.12.2026: speak_channel "default" (the card is in the normal shade, on the lock screen; Android may ring once when a
 # reading begins) or "quiet" (a silent channel); guard_other_apps: any other app on the microphone holds the voice too;
 # subtitle: "shade" only (Marko's rule of 15.11.2026; "screen" = design option B, not built)
-SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto"}
+SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto", "prebuffer": "all"}
 
 def load_settings():
     try:
@@ -452,7 +479,111 @@ def play_sentence(path):
         return play_sentence(path)
     return None
 
+# 7.12.2026 (Marko: "please generate the whole audio and then play it, not piece by piece"): prebuffer "all" (default) makes
+# EVERY sentence first (3 at a time; the card says "preparing i of n"), then ONE mpv plays them as a gapless playlist, so the
+# reading is one unbroken voice. The card still follows the sentence (mpv playlist-pos), pause/guard pause the one process at
+# the exact place, speed is live. "stream" = the old way (each sentence made while the one before plays).
+def play_all(files, on_index):
+    """one mpv, every file in order, gapless; returns None when finished, or the action that cut it short"""
+    import signal
+    mpv = shutil.which("mpv")
+    try:
+        os.remove(SOCK)
+    except OSError:
+        pass
+    cmd = [mpv, "--no-video", "--really-quiet", "--no-terminal", "--gapless-audio=yes", "--prefetch-playlist=yes",
+           "--speed=%s" % STATE["speed"], "--input-ipc-server=" + SOCK] + (["--pause"] if eff_paused() else []) + files
+    STATE["engine"] = "mpv"
+    t0 = time.time()
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    STATE["proc"] = p
+    if eff_paused() != ("--pause" in cmd):
+        threading.Timer(0.3, apply_pause).start()
+    last = -1
+    while p.poll() is None:
+        act = STATE["action"]
+        if act:
+            try:
+                os.kill(p.pid, signal.SIGCONT)
+            except Exception:
+                pass
+            p.terminate()
+            p.wait()
+            return act
+        try:
+            pos = mpv_ipc("get_property", "playlist-pos").get("data")
+            if isinstance(pos, int) and pos >= 0 and pos != last:
+                last = pos
+                on_index(pos)
+        except Exception:
+            pass
+        time.sleep(0.1)
+    wall = time.time() - t0
+    extra = ""
+    fp = shutil.which("ffprobe")
+    if fp and not STATE["paused"] and not STATE["held"]:
+        try:
+            dur = sum(float(subprocess.run([fp, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f],
+                                           capture_output=True, text=True, timeout=10).stdout.strip() or 0) for f in files)
+            dur /= STATE["speed"] or 1.0
+            extra = ", audio %.2fs, overhead %.0f ms in all (%.0f ms per sentence change)" % (
+                dur, (wall - dur) * 1000, (wall - dur) * 1000 / max(1, len(files) - 1))
+        except Exception:
+            pass
+    log("played %d sentences in one mpv (gapless) rc=%s %.2fs%s" % (len(files), p.returncode, wall, extra))
+    return None
+
+def run_all(item, frm):
+    import concurrent.futures as cf
+    sents = split_sentences(item["text"])
+    files = [None] * len(sents)
+    STATE["msg"] = {"from": frm, "sents": sents, "idx": 0, "preparing": 0}
+    STATE["lastitem"] = item
+    KICK.set()
+    done = [0]
+    t0 = time.time()
+    def one(i):
+        if STATE["action"] in ("stop", "skip"):
+            return
+        try:
+            files[i] = speak(sents[i], item["lang"])
+        except Exception as e:
+            log("render error %s" % e)
+        done[0] += 1
+        STATE["msg"]["preparing"] = done[0]
+        KICK.set()
+    with cf.ThreadPoolExecutor(3) as ex:
+        list(ex.map(one, range(len(sents))))
+    STATE["msg"]["preparing"] = None
+    keep = [(t, f) for t, f in zip(sents, files) if f]
+    log("prepared %d of %d sentences in %.1fs, playing them as one" % (len(keep), len(sents), time.time() - t0))
+    act = STATE["action"] if STATE["action"] in ("stop", "skip") else None
+    while keep and not act:
+        STATE["msg"]["sents"] = [t for t, _ in keep]
+        def at(i):
+            STATE["msg"]["idx"] = i
+            KICK.set()
+        at(0)
+        act = play_all([f for _, f in keep], at)
+        if act:
+            STATE["action"] = None
+        if act == "restart":
+            act = None
+            continue
+        break
+    STATE["action"] = None if act else STATE["action"]
+    for f in files:
+        if f:
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+    STATE["msg"] = None
+    KICK.set()
+
 def run_message(item):
+    if item["kind"] == "say" and SET.get("prebuffer") == "all" and shutil.which("mpv") and not STATE.get("mpv_bad"):
+        return run_all(item, item.get("from", "unknown"))
     frm = item.get("from", "unknown")
     if item["kind"] == "play":
         sents, files = ["(audio)"], [item["path"]]
@@ -525,7 +656,9 @@ def notifier():
         m = STATE["msg"]
         if m:
             sents, i = m["sents"], m["idx"]
-            if STATE["held"]:
+            if m.get("preparing") is not None:
+                state = "\u23f3 preparing %d of %d" % (m["preparing"], len(sents))
+            elif STATE["held"]:
                 state = "\u23f8 waiting: %s" % guard_why()
             elif STATE["paused"]:
                 state = "\u23f8 paused"
@@ -656,7 +789,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/health"):
             m = STATE["msg"]
             self.send(200, {"ok": True, "device": DEVICE, "proot": HOME == "/root", "queued": Q.qsize(), "speaking": bool(m),
-                            "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")),
+                            "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")), "ffmpeg": bool(shutil.which("ffmpeg")), "hr_curve": os.path.exists(CURVE),
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
                             "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "signed", "auth": "hmac",
@@ -742,10 +875,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 j = {}
             bad = [k for k in j if k not in SET or type(j[k]) is not type(SET[k])]
             if j.get("speak_channel") not in (None, "default", "quiet") or j.get("subtitle") not in (None, "shade") \
-                    or j.get("speak_card") not in (None, "auto", "termux"):
+                    or j.get("speak_card") not in (None, "auto", "termux") or j.get("prebuffer") not in (None, "all", "stream"):
                 bad.append("value")
             if bad:
-                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade", "bad": bad})
+                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade, speak_card auto|termux, prebuffer all|stream", "bad": bad})
             SET.update(j)
             save_settings()
             if "speak_channel" in j:
@@ -773,6 +906,15 @@ class H(http.server.BaseHTTPRequestHandler):
             FAILS.clear()
             log("LAN token set: LAN open with the token")
             self.send(200, {"ok": True, "lan_open": True})
+        elif self.path.startswith("/curve"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if 0 < n < 200000 else b""
+            if raw[:4] != b"RIFF":
+                return self.send(400, {"ok": False, "error": "a wav file is expected"})
+            os.makedirs(os.path.dirname(CURVE), exist_ok=True)
+            open(CURVE, "wb").write(raw)
+            log("Gabrijela's curve stored (%d bytes)" % len(raw))
+            self.send(200, {"ok": True, "bytes": len(raw), "ffmpeg": bool(shutil.which("ffmpeg"))})
         elif self.path.startswith("/keys"):
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
@@ -890,6 +1032,7 @@ if __name__ == "__main__":
     threading.Thread(target=notifier, daemon=True).start()
     threading.Thread(target=guard_loop, daemon=True).start()
     threading.Thread(target=ensure_mpv, daemon=True).start()
+    threading.Thread(target=ensure_ffmpeg, daemon=True).start()
     try:
         srv = S(("0.0.0.0", PORT), H)
     except OSError as e:

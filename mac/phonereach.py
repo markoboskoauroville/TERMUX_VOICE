@@ -110,16 +110,86 @@ def ts_running():
         return False
 
 
+SCAN_EVERY = 300
+CURVE = HOME + "/.voice/edge/gabrijela.match.wav"
+
+
+def my_lan():
+    """this Mac's own address on the home network (a UDP connect only picks the route, nothing is sent)"""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.255.255", 9))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip if ip.startswith(("192.168.", "10.", "172.")) else None
+    except Exception:
+        return None
+
+
+def scan_lan(pid, st):
+    """7.12.2026: a phone whose Wi-Fi address changed (DHCP gave it another one) is found again: every address of this
+    Mac's /24 is tried on :8840 (0.4 s, 128 at once), and an open one must answer a SIGNED /health with this phone's name.
+    At most once every 5 minutes per phone. Android phones do not announce themselves on mDNS, so the scan is the way."""
+    import socket, concurrent.futures as cf
+    me, tok = my_lan(), token()
+    rec = st.setdefault(pid, {})
+    if not me or not tok or time.time() - rec.get("scanned", 0) < SCAN_EVERY:
+        return None
+    rec["scanned"] = time.time()
+    net = me.rsplit(".", 1)[0]
+    def open_(ip):
+        c = socket.socket(); c.settimeout(0.4)
+        try:
+            c.connect((ip, PORT)); return ip
+        except Exception:
+            return None
+        finally:
+            c.close()
+    with cf.ThreadPoolExecutor(128) as ex:
+        found = [x for x in ex.map(open_, ["%s.%d" % (net, i) for i in range(1, 255)]) if x and x != me]
+    for ip in found:
+        try:
+            if http("http://%s:%d" % (ip, PORT), "/health", timeout=1.5, tok=tok).get("device") == PHONES[pid]["name"]:
+                rec["lan"] = ip
+                return ip
+        except Exception:
+            pass
+    return None
+
+
+def ensure_curve(base, use_tok, h):
+    """Gabrijela's curve on the phone (Croatian = Edge Gabrijela through her curve, as on the Mac): sent once when missing"""
+    if h.get("hr_curve") or not os.path.exists(CURVE):
+        return False
+    try:
+        http(base, "/curve", open(CURVE, "rb").read(), timeout=5, tok=token() if use_tok else None)
+        return True
+    except Exception:
+        return False
+
+
 def probe(pid, route, st):
     """(base url, needs token, health) or None"""
     p, tok = PHONES[pid], token()
     try:
         if route == "lan":
             ip = st.get(pid, {}).get("lan")
-            if not ip or not tok:
+            if not tok:
                 return None
-            base = "http://%s:%d" % (ip, PORT)
-            h = http(base, "/health", timeout=1.2, tok=tok)
+            try:
+                if not ip:
+                    raise OSError("no address yet")
+                base = "http://%s:%d" % (ip, PORT)
+                h = http(base, "/health", timeout=1.2, tok=tok)
+                if h.get("device") != p["name"]:
+                    raise OSError("another device on that address")
+            except Exception:
+                ip = scan_lan(pid, st)          # the address changed: look for it on this Mac's network
+                if not ip:
+                    return None
+                base = "http://%s:%d" % (ip, PORT)
+                h = http(base, "/health", timeout=1.2, tok=tok)
             use_tok = True
         elif route == "tailscale":
             if not ts_running():
