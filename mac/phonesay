@@ -6,8 +6,6 @@ case "$1" in status|log|speed|keys|update) ;; *) [ "$(tr -d ' \n' < ~/.mantra/vo
 # 7.12.2026: every phone is reached by phonereach, in Marko's order: Wi-Fi (with the token), Tailscale, adb forward
 REACH="python3 $(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/phonereach.py"
 pcall(){ $REACH call "$@"; }   # pcall <phone> <path> [json]
-ADB=~/Library/Android/sdk/platform-tools/adb
-LANGSAY=~/Developer/claude-code/tools/langsay
 FROM="Mac${PHONESAY_SESSION:+ · $PHONESAY_SESSION}"
 if [ "$1" = --from ]; then FROM=$2; shift 2; fi
 if [ "$1" = status ]; then
@@ -35,22 +33,7 @@ fi
 who=$1; shift; lang=en
 case $1 in hr|en) [ $# -ge 2 ] && { lang=$1; shift; };; esac
 text="$*"
-case $who in both) targets="nothing pixel";; *) targets=$who;; esac
-json=$(python3 -c 'import json,sys;print(json.dumps({"text":sys.argv[1],"lang":sys.argv[2],"from":sys.argv[3]}))' "$text" "$lang" "$FROM")
-dev(){ case "$1" in nothing) echo "Nothing Phone";; pixel) echo "Pixel 7";; *) echo "$1";; esac; }
-# 25.11.2026 (Marko: pause playing media while the voice talks): the same module as the Voice Engine (MANTRA_VOICE tools/mediapause.py),
-# held for the length of the sentence (about 0.4 s a word + 3 s) and given back by its own watchdog; silent when nothing plays
-secs=$(python3 -c 'import sys;print(int(len(sys.argv[1].split())*0.4)+3)' "$text")
-~/.local/bin/mediapause hold "$secs" >/dev/null 2>&1
-for t in $targets; do
-  if pcall $t /say "$json" >/dev/null 2>&1; then
-    echo "$t: said by voiced"
-    if [ "$who" = both ]; then   # tell the other phone who speaks where (small line, ten seconds)
-      for o in $targets; do [ $o = $t ] || pcall $o /now "$(python3 -c 'import json,sys;print(json.dumps({"device":sys.argv[1],"from":sys.argv[2]}))' "$(dev $t)" "$FROM")" >/dev/null 2>&1; done
-    fi
-  else
-    # 7.12.2026: no more mp3 pushed by adb and opened in a player app on his screen (voice-text-only.md): say so, exit 1
-    echo "phonesay: $t not reached (Wi-Fi, Tailscale, adb all tried): not spoken" >&2; rc=1
-  fi
-done
-exit ${rc:-0}
+# 7.12.2026 stage 3: the saying goes through the one door `voice` (MANTRA_VOICE/tools/voice.py): VOICE ENGINE switch,
+# phonereach routes (Wi-Fi signed, Tailscale, adb), mediapause on the Mac while a phone speaks. This line stays as it was.
+case $who in both|all) who=phones;; esac
+exec python3 ~/Developer/MANTRA_VOICE/tools/voice.py say --on "$who" --from "$FROM" --lang "$lang" "$text"
