@@ -135,7 +135,7 @@ def render_speechify(text, out):
         body = json.dumps({"input": text, "voice_id": VOICE_ID, "model": MODEL, "audio_format": "mp3"}).encode()
         req = urllib.request.Request(SPEECHIFY, body, {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=40) as r:
+            with urllib.request.urlopen(req, timeout=12) as r:
                 data = json.loads(r.read())
             open(out, "wb").write(base64.b64decode(data["audio_data"]))
             log("speechify key %d of %d" % (i + 1, len(keys)))
@@ -148,13 +148,85 @@ def render_speechify(text, out):
             raise
     return False
 
-def render_edge(text, lang, out):
-    code = "import asyncio,edge_tts,sys\nasyncio.run(edge_tts.Communicate(sys.argv[1],sys.argv[2]).save(sys.argv[3]))"
-    r = subprocess.run([sys.executable, "-c", code, text, VOICES.get(lang, VOICES["en"]), out],
-                       capture_output=True, timeout=45)
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.decode()[-200:])
-    return True
+# 7.12.2026 evening (Marko: "Generating is too slow. You need to just send text and the local engine needs to play it."):
+# 8 Croatian sentences took 58 s before the first sound. Causes measured: (1) a new python process per sentence (import
+# edge_tts each time), (2) Edge answering "No audio was received" for about 1 request in 4 (on the Mac too, the same text;
+# it is the service, worst with edge-tts 7.3.x), each failure costing 3 s before the retry, sometimes 12 s, (3) prebuffer
+# "all" waiting for every sentence. Now: Edge runs inside this process on one event loop; each request has a hard limit;
+# when the first request has no audio after HEDGE s a second one goes beside it and the first good answer wins (a "hedged"
+# request); edge-tts is kept at 7.4.2 or newer; and "flow" plays sentence 1 as soon as it exists (see run_flow).
+EDGE = {"loop": None, "ver": None, "fails": 0}
+EDGE_MIN = (7, 4, 2)
+HEDGE = 2.5          # s without audio before a second request goes out beside the first
+EDGE_TRY = 8.0       # s a single request may take
+EDGE_MAX = 4         # requests per sentence at most
+
+def edge_loop():
+    with LOCK:
+        if EDGE["loop"] is None:
+            import asyncio
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, daemon=True).start()
+            EDGE["loop"] = loop
+    return EDGE["loop"]
+
+def edge_once(text, lang, out):
+    import asyncio, edge_tts
+    async def go():
+        await asyncio.wait_for(edge_tts.Communicate(text, VOICES.get(lang, VOICES["en"]), connect_timeout=4).save(out), EDGE_TRY)
+    return asyncio.run_coroutine_threadsafe(go(), edge_loop())
+
+def render_edge(text, lang, out, deadline=15.0):
+    import concurrent.futures as cf
+    t0, futs, n, errs = time.time(), {}, 0, []
+    def start():
+        nonlocal n
+        n += 1
+        o = "%s.%d.mp3" % (out[:-4], n)
+        futs[edge_once(text, lang, o)] = o
+    start()
+    try:
+        while futs and time.time() - t0 < deadline:
+            done, _ = cf.wait(list(futs), timeout=HEDGE, return_when=cf.FIRST_COMPLETED)
+            for f in done:
+                o = futs.pop(f)
+                e = f.exception()
+                if e is None and os.path.exists(o) and os.path.getsize(o) > 0:
+                    os.replace(o, out)
+                    if n > 1 or errs:
+                        log("edge: %d requests for one sentence (%s), audio after %.1fs" % (n, ", ".join(errs) or "the first was slow", time.time() - t0))
+                    return True
+                errs.append(type(e).__name__ if e else "empty")
+                EDGE["fails"] += 1
+            if n < EDGE_MAX and len(futs) < 2:
+                start()      # the one in flight is slow (hedge), or one failed (replace it)
+    finally:
+        for f, o in futs.items():
+            f.cancel()
+    raise RuntimeError("edge: no audio after %d requests in %.1fs (%s)" % (n, time.time() - t0, ", ".join(errs) or "too slow"))
+
+def ensure_edge():
+    """edge-tts 7.4.2 or newer (7.3.1 failed 1 request in 4 on the same sentences that 7.4.2 made at once, 7.12.2026)"""
+    try:
+        import edge_tts
+        v = edge_tts.__version__
+    except Exception:
+        v = "missing"
+    EDGE["ver"] = v
+    try:
+        old = tuple(int(x) for x in re.findall(r"\d+", v)[:3]) < EDGE_MIN
+    except Exception:
+        old = True
+    if not old:
+        return
+    log("edge-tts %s is old or missing: pip install -U edge-tts" % v)
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts"], capture_output=True, text=True, timeout=600)
+    log("pip install -U edge-tts rc=%s %s" % (r.returncode, (r.stderr or "").strip()[-120:]))
+    if r.returncode == 0:
+        while STATE.get("msg") or not Q.empty():
+            time.sleep(2)
+        log("restarting for the new edge-tts")
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
 
 # 7.12.2026 (Marko: "Gabrijela should be the voice"): Croatian = Edge hr-HR-GabrijelaNeural through HER CURVE, the same as the
 # Mac's Edge path (langsay eq(): the FIR built against Speechify, ffmpeg afir, 128k mp3 24 kHz mono). The curve file is sent by
@@ -162,15 +234,22 @@ def render_edge(text, lang, out):
 CURVE = os.path.join(HOME, ".voiced", "gabrijela.match.wav")
 
 def gabrijela_curve(src, dst):
+    """her curve, loudness and the level check in ONE ffmpeg run: returns (mean dB, max dB), or None when it failed"""
     ff = shutil.which("ffmpeg")
     if not (ff and os.path.exists(CURVE)):
-        return False
-    r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-i", CURVE, "-lavfi",
+        return None
+    r = subprocess.run([ff, "-hide_banner", "-nostats", "-y", "-i", src, "-i", CURVE, "-lavfi",
                         # 7.12.2026: the curve takes about 11 dB away (mean -32 dB): loudnorm brings it back to -16 LUFS
                         "[0:a]aresample=24000,pan=mono|c0=c0[a];[a][1:a]afir=dry=1:wet=1:gtype=none,"
-                        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
-                        "-ac", "1", "-ar", "24000", "-b:a", "128k", dst], capture_output=True, timeout=60)
-    return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+                        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000,volumedetect",
+                        "-ac", "1", "-ar", "24000", "-b:a", "128k", dst], capture_output=True, text=True, timeout=60)
+    if not (r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0):
+        return None
+    try:
+        g = lambda k: float(re.search(k + r": (-?[\d.]+|-inf) dB", r.stderr).group(1).replace("-inf", "-200"))
+        return g("mean_volume"), g("max_volume")
+    except Exception:
+        return level(dst)
 
 def level(path):
     """(mean dB, max dB) of a clip, or None without ffmpeg. 7.12.2026: a reading Marko could not hear: every clip is measured"""
@@ -220,24 +299,14 @@ def speak(text, lang):
     engines = []
     if lang == "en":
         engines.append(("speechify", lambda: render_speechify(text, out)))
-    def edge_retry():
-        # Edge refuses some requests when several sentences are made at once ("No audio was received", 7.12.2026):
-        # try again, up to 4 times, a little later each time, so no sentence is ever dropped from a reading
-        for n in range(4):
-            try:
-                return render_edge(text, lang, out)
-            except Exception as e:
-                if n == 3:
-                    raise
-                log("edge-tts try %d failed (%s), again" % (n + 1, str(e).strip().splitlines()[-1][:60] if str(e).strip() else e))
-                time.sleep(0.6 * (n + 1))
-    engines.append(("edge-tts", edge_retry))
+    engines.append(("edge-tts", lambda: render_edge(text, lang, out)))    # hedged, in this process (render_edge)
     for name, fn in engines:
         try:
             if fn() and os.path.exists(out) and os.path.getsize(out) > 0:
+                lv = None
                 if lang == "hr" and name == "edge-tts":
                     cur = out[:-4] + "_g.mp3"
-                    lv = level(cur) if gabrijela_curve(out, cur) else None
+                    lv = gabrijela_curve(out, cur)
                     if lv and lv[1] > SILENT_MAX:
                         os.replace(cur, out)
                         name = "edge-tts Gabrijela + her curve"
@@ -245,7 +314,8 @@ def speak(text, lang):
                         if lv:
                             log("SILENT CLIP after Gabrijela's curve (max %.1f dB): the raw Gabrijela speaks instead" % lv[1])
                         name = "edge-tts Gabrijela WITHOUT her curve (%s)" % ("no curve file" if not os.path.exists(CURVE) else "curve failed or silent")
-                lv = level(out)
+                        lv = None
+                lv = lv or level(out)
                 STATE["level"] = lv
                 if lv and lv[1] <= SILENT_MAX:
                     log("SILENT CLIP from %s (max %.1f dB, mean %.1f dB), not played: %s" % (name, lv[1], lv[0], text[:60]))
@@ -269,7 +339,13 @@ KICK = threading.Event()
 # 7.12.2026: speak_channel "default" (the card is in the normal shade, on the lock screen; Android may ring once when a
 # reading begins) or "quiet" (a silent channel); guard_other_apps: any other app on the microphone holds the voice too;
 # subtitle: "shade" only (Marko's rule of 15.11.2026; "screen" = design option B, not built)
-SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto", "prebuffer": "all"}
+SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto", "prebuffer": "flow",
+       "local_fallback": False}
+# prebuffer: "flow" (default since 7.12.2026 evening) = sound as soon as sentence 1 exists, the rest made ahead and joined
+# into the same mpv without a gap; "all" = everything made first (58 s of silence for 8 sentences: never again the default);
+# "stream" = the oldest way, one mpv per sentence (a small gap at every sentence).
+# local_fallback: a sentence no cloud voice could make is spoken by the phone's own TTS. OFF: the only engine installed is
+# Google's, and Marko forbade that voice (24.11.2026); it is switched on only by his word.
 
 def load_settings():
     try:
@@ -639,8 +715,163 @@ def run_all(item, frm):
     STATE["msg"] = None
     KICK.set()
 
+def flow_play(sents, files, evs, t_in, counts):
+    """one mpv in idle mode: each sentence is appended the moment it exists (loadfile append-play), so playback starts
+    with sentence 1 and the joins are gapless; a wait for a sentence not made yet is measured and logged as a gap.
+    Returns None when finished, or the action that cut it short."""
+    import signal
+    mpv = shutil.which("mpv")
+    try:
+        os.remove(SOCK)
+    except OSError:
+        pass
+    p, order, i, last, gap0 = None, [], 0, -2, None
+    n = len(sents)
+    while True:
+        act = STATE["action"]
+        if act:
+            if p and p.poll() is None:
+                try:
+                    os.kill(p.pid, signal.SIGCONT)
+                except Exception:
+                    pass
+                p.terminate()
+                p.wait()
+            return act
+        while i < n and evs[i].is_set():
+            f = files[i]
+            if f and p is None:
+                p = subprocess.Popen([mpv, "--no-video", "--really-quiet", "--no-terminal", "--idle=yes", "--gapless-audio=yes",
+                                      "--prefetch-playlist=yes", "--speed=%s" % STATE["speed"], "--input-ipc-server=" + SOCK]
+                                     + (["--pause"] if eff_paused() else []) + [f], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                STATE["proc"], STATE["engine"], counts["started"] = p, "mpv", time.time()
+                threading.Timer(0.3, apply_pause).start()
+            elif f:
+                try:
+                    mpv_ipc("loadfile", f, "append-play")
+                except Exception:
+                    break               # mpv's socket is not up yet: next tick
+            elif SET.get("local_fallback") and shutil.which("termux-tts-speak"):
+                while p and p.poll() is None and not mpv_idle():
+                    time.sleep(0.05)
+                log("local voice (phone TTS) for sentence %d: %s" % (i + 1, sents[i][:60]))
+                subprocess.run(["termux-tts-speak", "-l", "hr" if counts["lang"] == "hr" else "en", sents[i]], timeout=60)
+            else:
+                log("sentence %d of %d could not be made, left out (no voice made it in time): %s" % (i + 1, n, sents[i][:60]))
+                counts["lost"] += 1
+            if f:
+                order.append(i)
+            i += 1
+        if p is None:
+            if i >= n:
+                return None
+            time.sleep(0.05)
+            continue
+        if p.poll() is not None:
+            log("mpv ended by itself rc=%s" % p.returncode)
+            if p.returncode not in (0, 4) and time.time() - counts["started"] < 1.5:
+                STATE["mpv_bad"] = True
+            return None
+        try:
+            idle = mpv_idle()
+            pos = mpv_ipc("get_property", "playlist-pos").get("data")
+            if isinstance(pos, int) and 0 <= pos < len(order) and pos != last:
+                last = pos
+                STATE["msg"]["idx"] = order[pos]
+                KICK.set()
+            if counts["first"] is None and not eff_paused():
+                tp = mpv_ipc("get_property", "time-pos").get("data")
+                if isinstance(tp, (int, float)) and tp > 0:
+                    counts["first"] = time.time()
+                    STATE["sounding"] = counts["id"]
+                    STATE["msg"]["preparing"] = None
+                    log("first sound %.1fs after the text arrived" % (counts["first"] - t_in))
+                    KICK.set()
+            if idle:
+                if i >= n:
+                    try:
+                        mpv_ipc("quit")
+                    except Exception:
+                        pass
+                    try:
+                        p.wait(3)
+                    except Exception:
+                        p.terminate()
+                    return None
+                if gap0 is None and not eff_paused():
+                    gap0 = time.time()
+            elif gap0 is not None:
+                counts["gaps"].append(time.time() - gap0)
+                gap0 = None
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+def mpv_idle():
+    try:
+        return bool(mpv_ipc("get_property", "idle-active").get("data"))
+    except Exception:
+        return False
+
+def run_flow(item, frm):
+    import concurrent.futures as cf
+    sents = split_sentences(item["text"])
+    files = [None] * len(sents)
+    evs = [threading.Event() for _ in sents]
+    t_in = item.get("t") or time.time()
+    counts = {"first": None, "gaps": [], "lost": 0, "started": 0.0, "lang": item["lang"], "id": item.get("id")}
+    STATE["msg"] = {"from": frm, "sents": sents, "idx": 0, "preparing": 0, "id": item.get("id")}   # "⏳ preparing" until the first sound
+    STATE["lastitem"] = item
+    KICK.set()
+    fails0 = EDGE["fails"]
+    cancel = threading.Event()
+    def one(i):
+        if not cancel.is_set():
+            try:
+                files[i] = speak(sents[i], item["lang"])
+            except Exception as e:
+                log("render error %s" % e)
+        evs[i].set()
+        m = STATE.get("msg")
+        if m is not None and counts["first"] is None and m.get("preparing") is not None:
+            m["preparing"] = sum(e.is_set() for e in evs)
+            KICK.set()
+    ex = cf.ThreadPoolExecutor(2)          # sentence 1 first; two in flight at most (Edge refuses more at once)
+    for i in range(len(sents)):
+        ex.submit(one, i)
+    ex.shutdown(wait=False)
+    act = None
+    while True:
+        act = flow_play(sents, files, evs, t_in, counts)
+        if act:
+            STATE["action"] = None
+        if act == "restart":
+            counts["gaps"] = []
+            continue
+        break
+    cancel.set()
+    g = counts["gaps"]
+    log("flow: %d sentences, first sound %s, Edge failures %d, %d waits for a sentence not made yet (%.1fs in all), %d left out%s" % (
+        len(sents), ("%.1fs after arrival" % (counts["first"] - t_in)) if counts["first"] else "never",
+        EDGE["fails"] - fails0, len(g), sum(g), counts["lost"], (", " + act) if act else ""))
+    def clean():
+        ex.shutdown(wait=True)
+        for f in files:
+            if f:
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+    threading.Thread(target=clean, daemon=True).start()
+    STATE["msg"] = None
+    STATE["sounding"] = None
+    KICK.set()
+
 def run_message(item):
-    if item["kind"] == "say" and SET.get("prebuffer") == "all" and shutil.which("mpv") and not STATE.get("mpv_bad"):
+    ok_mpv = shutil.which("mpv") and not STATE.get("mpv_bad")
+    if item["kind"] == "say" and SET.get("prebuffer", "flow") == "flow" and ok_mpv:
+        return run_flow(item, item.get("from", "unknown"))
+    if item["kind"] == "say" and SET.get("prebuffer") == "all" and ok_mpv:
         return run_all(item, item.get("from", "unknown"))
     frm = item.get("from", "unknown")
     if item["kind"] == "play":
@@ -692,6 +923,7 @@ def run_message(item):
 def worker():
     while True:
         item = Q.get()
+        STATE["cur_item"] = item
         STATE["idle"] = False
         try:
             run_message(item)
@@ -814,6 +1046,9 @@ def lan_ip():
     except Exception:
         return None
 
+SAYLOCK = threading.Lock()
+SAYID = [int(time.time()) % 100000 * 10]
+
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -851,7 +1086,8 @@ class H(http.server.BaseHTTPRequestHandler):
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
                             "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "signed", "auth": "hmac",
-                            "held": STATE["held"], "why": guard_why(), "settings": SET, "channels": CHANNELS, "ttt_card": TTT_CARD["ok"]})
+                            "held": STATE["held"], "why": guard_why(), "settings": SET,
+                            "id": (m.get("id") if m else None), "sounding": STATE.get("sounding"), "edge": EDGE["ver"], "edge_fails": EDGE["fails"], "channels": CHANNELS, "ttt_card": TTT_CARD["ok"]})
         elif self.path.startswith("/guardwait"):
             # the long poll of the guard across devices: answers when "here" changes, or after t seconds (max 25)
             import urllib.parse
@@ -900,9 +1136,26 @@ class H(http.server.BaseHTTPRequestHandler):
                     pass
             if not text:
                 return self.send(400, {"ok": False, "error": "empty"})
-            Q.put({"kind": "say", "text": text, "lang": "hr" if lang == "hr" else "en", "from": frm})
+            # 7.12.2026: the same text from the same sender while the first copy is still being made or read is not queued
+            # again (Marko heard nothing, asked again, and 3 copies were waiting); /restart is the way to hear it again
+            with SAYLOCK:
+                cur = STATE.get("cur_item") if STATE.get("msg") else None
+                same = lambda it: it and it.get("kind") == "say" and it.get("text") == text and it.get("from") == frm
+                if same(cur):
+                    log("duplicate from %s refused (it is being %s): %s" % (frm, "read" if STATE.get("sounding") == cur.get("id") else "made", text[:50]))
+                    return self.send(200, {"ok": True, "duplicate": True, "id": cur.get("id"),
+                                           "state": "speaking" if STATE.get("sounding") == cur.get("id") else "preparing"})
+                with Q.mutex:
+                    waiting = list(Q.queue)
+                if any(same(it) for it in waiting):
+                    log("duplicate from %s refused (already queued): %s" % (frm, text[:50]))
+                    return self.send(200, {"ok": True, "duplicate": True, "state": "queued"})
+                SAYID[0] += 1
+                ahead = len(waiting) + (1 if STATE.get("msg") else 0)
+                Q.put({"kind": "say", "text": text, "lang": "hr" if lang == "hr" else "en", "from": frm, "id": SAYID[0], "t": time.time()})
             log("say queued [%s] from %s: %s" % (lang, frm, text[:60]))
-            self.send(200, {"ok": True, "queued": Q.qsize()})
+            self.send(200, {"ok": True, "queued": Q.qsize(), "id": SAYID[0], "ahead": ahead,
+                            "state": "preparing" if not ahead else "queued"})
         elif self.path.startswith("/cardack"):
             n = int(self.headers.get("Content-Length") or 0)
             try:
@@ -1093,6 +1346,7 @@ if __name__ == "__main__":
     threading.Thread(target=guard_loop, daemon=True).start()
     threading.Thread(target=ensure_mpv, daemon=True).start()
     threading.Thread(target=ensure_ffmpeg, daemon=True).start()
+    threading.Thread(target=ensure_edge, daemon=True).start()
     try:
         srv = S(("0.0.0.0", PORT), H)
     except OSError as e:
