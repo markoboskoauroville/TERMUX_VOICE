@@ -733,7 +733,7 @@ def notifier():
             b = "Speed %.2f\u00d7 \u00b7 queue %d \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), i + 1, len(sents))
             if b != last_b:
                 last_b = b
-                notify("voiced-ctl", "Voice controls", b, [("\U0001f509 quieter", "voldown"), ("\U0001f50a louder", "volup"), ("\u23ed next", "next")],
+                notify("voiced-ctl", "Voice controls", b, [("\u23f9 stop", "stop"), ("\u21bb restart", "restart"), ("\u23ed next", "next")],
                        True, "default", None, CHANNELS["ctl"])
             shown = True
         elif shown and Q.empty():
