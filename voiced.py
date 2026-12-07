@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """voiced: tiny voice daemon for Termux. Plays audio POSTed from the Mac. Stdlib only."""
-import base64, re, stat, http.server, ipaddress, json, os, queue, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
+import base64, hmac, re, stat, http.server, ipaddress, json, os, queue, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
 
 PORT = 8840
 HOME = os.path.expanduser("~")
@@ -398,12 +398,40 @@ def ensure_mpv():
         log("pkg upgrade rc=%s, mpv works: %s" % (r.returncode, mpv_works()))
     STATE["mpv_bad"] = not mpv_works()
 
-def allowed(ip):
+TOKENF = os.path.join(HOME, ".voiced", "token")
+FAILS = {}
+
+def trusted(ip):
+    """loopback (adb forward, this phone) and Tailscale: trusted without a token"""
     try:
         a = ipaddress.ip_address(ip)
         return a.is_loopback or a in TS
     except Exception:
         return False
+
+def token_ok(given):
+    """7.12.2026 (Marko: "the most important connection is local network, Wi-Fi"): a LAN caller must send
+    X-Voice-Token equal to ~/.voiced/token (set by the Mac over a trusted route, POST /token). No token file = LAN closed."""
+    try:
+        want = open(TOKENF).read().strip()
+    except OSError:
+        return False
+    return bool(given) and len(want) >= 32 and hmac.compare_digest(given.strip(), want)
+
+def allowed(ip, given=None):
+    return trusted(ip) or token_ok(given)
+
+def lan_ip():
+    """the phone's own address on the local network (no packet is sent: a UDP connect only picks the route)"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.255.255", 9))
+        ip = s.getsockname()[0]
+        s.close()
+        a = ipaddress.ip_address(ip)
+        return ip if a.is_private and a not in TS and not a.is_loopback else None
+    except Exception:
+        return None
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -416,8 +444,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
     def guard(self):
-        if not allowed(self.client_address[0]):
-            log("403 " + self.client_address[0])
+        ip = self.client_address[0]
+        if not allowed(ip, self.headers.get("X-Voice-Token")):
+            n = FAILS.get(ip, 0) + 1
+            FAILS[ip] = n
+            if n <= 5 or n % 100 == 0:
+                log("403 %s (%d)" % (ip, n))
+            time.sleep(min(2.0, 0.1 * n))     # a guesser is slowed down
             self.send(403, {"ok": False, "error": "forbidden"})
             return False
         return True
@@ -429,7 +462,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send(200, {"ok": True, "device": DEVICE, "proot": HOME == "/root", "queued": Q.qsize(), "speaking": bool(m),
                             "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")),
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
-                            "from": (m["from"] if m else None)})
+                            "from": (m["from"] if m else None),
+                            "lan": lan_ip(), "lan_open": os.path.exists(TOKENF), "via": "trusted" if trusted(self.client_address[0]) else "token"})
         elif self.path.startswith("/log"):
             try:
                 lines = open(LOG).read().splitlines()[-30:]
@@ -469,6 +503,28 @@ class H(http.server.BaseHTTPRequestHandler):
             Q.put({"kind": "say", "text": text, "lang": "hr" if lang == "hr" else "en", "from": frm})
             log("say queued [%s] from %s: %s" % (lang, frm, text[:60]))
             self.send(200, {"ok": True, "queued": Q.qsize()})
+        elif self.path.startswith("/token"):
+            # the LAN token: only over a trusted route (adb forward or Tailscale), never from the Wi-Fi itself
+            if not trusted(self.client_address[0]):
+                return self.send(403, {"ok": False, "error": "token only over adb or Tailscale"})
+            n = int(self.headers.get("Content-Length") or 0)
+            tok = (self.rfile.read(n).decode("utf-8", "replace") if n else "").strip()
+            if tok == "-":
+                try:
+                    os.remove(TOKENF)
+                except OSError:
+                    pass
+                log("LAN token removed: LAN closed")
+                return self.send(200, {"ok": True, "lan_open": False})
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", tok):
+                return self.send(400, {"ok": False, "error": "token: 32 to 128 of A-Z a-z 0-9 _ -"})
+            os.makedirs(os.path.dirname(TOKENF), exist_ok=True)
+            with open(TOKENF, "w") as f:
+                f.write(tok + "\n")
+            os.chmod(TOKENF, stat.S_IRUSR | stat.S_IWUSR)
+            FAILS.clear()
+            log("LAN token set: LAN open with the token")
+            self.send(200, {"ok": True, "lan_open": True})
         elif self.path.startswith("/keys"):
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
