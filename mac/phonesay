@@ -3,31 +3,30 @@
 # Sends TEXT to the voice daemon on the phone (POST /say); the phone renders and speaks it itself.
 # 21.11.2026 VOICE ENGINE ON / OFF: ~/.mantra/voice_engine_state "off" = every session quiet; nothing is sent to a phone
 case "$1" in status|log|speed|keys|update) ;; *) [ "$(tr -d ' \n' < ~/.mantra/voice_engine_state 2>/dev/null)" = off ] && { echo "phonesay: VOICE ENGINE is OFF, silent"; exit 0; };; esac
-ipof(){ case "$1" in nothing) echo 100.67.149.40;; pixel) echo 100.70.23.53;; *) echo "$1";; esac; }
+# 7.12.2026: every phone is reached by phonereach, in Marko's order: Wi-Fi (with the token), Tailscale, adb forward
+REACH="python3 $(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/phonereach.py"
+pcall(){ $REACH call "$@"; }   # pcall <phone> <path> [json]
 ADB=~/Library/Android/sdk/platform-tools/adb
 LANGSAY=~/Developer/claude-code/tools/langsay
 FROM="Mac${PHONESAY_SESSION:+ · $PHONESAY_SESSION}"
 if [ "$1" = --from ]; then FROM=$2; shift 2; fi
 if [ "$1" = status ]; then
-  for n in nothing pixel; do
-    printf '%s: ' $n; curl -s -m 3 http://$(ipof $n):8840/health || printf 'no answer'; echo
-  done; exit 0
+  $REACH status; exit 0
 fi
-if [ "$1" = log ]; then curl -s -m 3 http://$(ipof "$2"):8840/log | python3 -c 'import sys,json;print("\n".join(json.load(sys.stdin)["log"]))'; exit 0; fi
+if [ "$1" = log ]; then pcall "$2" /log | python3 -c 'import sys,json;print("\n".join(json.load(sys.stdin)["log"]))'; exit 0; fi
 if [ "$1" = speed ]; then
   who=${2:-both}; v=${3:?usage: phonesay speed nothing|pixel|both 1.2|+|-}; case $who in both) targets="nothing pixel";; *) targets=$who;; esac
   case $v in +|-) body="{\"step\":\"$v\"}";; *) body="{\"value\":$v}";; esac
-  for t in $targets; do echo "$t: $(curl -s -m 3 -X POST -d "$body" http://$(ipof $t):8840/speed || echo no answer)"; done; exit 0
+  for t in $targets; do echo "$t: $(pcall $t /speed "$body" 2>&1)"; done; exit 0
 fi
 if [ "$1" = keys ] || [ "$1" = update ]; then
   cmd=$1; who=${2:-both}; case $who in both) targets="nothing pixel";; *) targets=$who;; esac
   for t in $targets; do
-    ip=$(ipof $t)
     if [ $cmd = keys ]; then
-      # keys by shape (sk_...), through stdin, never in argv or on screen
-      r=$(grep -o -E 'sk_[A-Za-z0-9_-]{40,}' ~/Downloads/API/speechify_api.txt | curl -s -m 5 -X POST --data-binary @- http://$ip:8840/keys)
+      # keys by shape (sk_...), through stdin, never in argv or on screen; only over a trusted route (adb / Tailscale) or the token
+      r=$(grep -o -E 'sk_[A-Za-z0-9_-]{40,}' ~/Downloads/API/speechify_api.txt | $REACH call $t /keys - 2>&1)
     else
-      r=$(curl -s -m 25 -X POST -d "{\"ref\":\"$(git -C ~/Developer/TERMUX_VOICE rev-parse HEAD)\"}" http://$ip:8840/update)
+      r=$(pcall $t /update "{\"ref\":\"$(git -C ~/Developer/TERMUX_VOICE rev-parse HEAD)\"}" 2>&1)
     fi
     echo "$t: ${r:-no answer}"
   done; exit 0
@@ -44,19 +43,14 @@ dev(){ case "$1" in nothing) echo "Nothing Phone";; pixel) echo "Pixel 7";; *) e
 secs=$(python3 -c 'import sys;print(int(len(sys.argv[1].split())*0.4)+3)' "$text")
 ~/.local/bin/mediapause hold "$secs" >/dev/null 2>&1
 for t in $targets; do
-  ip=$(ipof $t)
-  if curl -s -m 3 -f -X POST -H 'Content-Type: application/json' -d "$json" http://$ip:8840/say >/dev/null; then
+  if pcall $t /say "$json" >/dev/null 2>&1; then
     echo "$t: said by voiced"
     if [ "$who" = both ]; then   # tell the other phone who speaks where (small line, ten seconds)
-      for o in $targets; do [ $o = $t ] || curl -s -m 2 -X POST -d "$(python3 -c 'import json,sys;print(json.dumps({"device":sys.argv[1],"from":sys.argv[2]}))' "$(dev $t)" "$FROM")" http://$(ipof $o):8840/now >/dev/null; done
+      for o in $targets; do [ $o = $t ] || pcall $o /now "$(python3 -c 'import json,sys;print(json.dumps({"device":sys.argv[1],"from":sys.argv[2]}))' "$(dev $t)" "$FROM")" >/dev/null 2>&1; done
     fi
   else
-    echo "phonesay: $t daemon did not answer, falling back to adb (mp3 rendered on the Mac)" >&2
-    f=$(mktemp -t phonesay).mp3
-    "$LANGSAY" --out "$f" $lang "$text" >/dev/null || { echo "phonesay: langsay failed" >&2; rm -f "$f"; continue; }
-    n=phonesay_$$.mp3
-    $ADB -s $ip:5555 push "$f" /sdcard/Download/$n >/dev/null &&
-    $ADB -s $ip:5555 shell am start -a android.intent.action.VIEW -d file:///sdcard/Download/$n -t audio/mpeg >/dev/null && echo "$t: adb fallback"
-    rm -f "$f"
+    # 7.12.2026: no more mp3 pushed by adb and opened in a player app on his screen (voice-text-only.md): say so, exit 1
+    echo "phonesay: $t not reached (Wi-Fi, Tailscale, adb all tried): not spoken" >&2; rc=1
   fi
 done
+exit ${rc:-0}

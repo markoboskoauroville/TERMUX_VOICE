@@ -6,7 +6,7 @@ Second is Tailscale. If not available, then debugging. It's a priority list."
 
     phonereach status [--json]        every phone: the route it answers on (lan / tailscale / adb), its address, state
     phonereach url nothing|pixel      prints the base URL of the daemon (exit 1 when no route answers)
-    phonereach call nothing|pixel PATH [JSON]   GET (or POST the JSON) on the daemon, the token added when needed
+    phonereach call nothing|pixel PATH [JSON|-]   GET (or POST the JSON, - = from stdin) on the daemon, the token added when needed
     phonereach token [nothing|pixel|both]   give the phone(s) the LAN token over a trusted route (adb or Tailscale)
     phonereach close nothing|pixel    take the LAN token away (the phone answers only adb and Tailscale again)
 
@@ -154,7 +154,12 @@ def reach(pid, quiet_save=False):
         if r:
             base, use_tok, h = r
             if h.get("lan"):
+                new = h["lan"] != me.get("lan")
                 me["lan"] = h["lan"]
+                if route != "lan" and new and h.get("lan_open"):   # a Wi-Fi address just learnt: Wi-Fi wins
+                    r2 = probe(pid, "lan", st)
+                    if r2:
+                        route, (base, use_tok, h) = "lan", r2
             me.update({"route": route, "base": base, "tok": use_tok, "lan_open": h.get("lan_open"), "seen": time.time()})
             save(st)
             # the first time a phone is reached over a trusted route without a LAN token, give it one
@@ -220,7 +225,8 @@ def main():
         print(r[1])
     elif cmd == "call" and len(a) > 2:
         try:
-            print(json.dumps(call(a[1], a[2], a[3].encode() if len(a) > 3 else None)))
+            body = (sys.stdin.read() if a[3] == "-" else a[3]).encode() if len(a) > 3 else None   # "-": the body from stdin (keys never in argv)
+            print(json.dumps(call(a[1], a[2], body)))
         except Exception as e:
             sys.exit("phonereach: %s" % e)
     elif cmd == "token":
