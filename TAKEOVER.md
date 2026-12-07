@@ -22,3 +22,5 @@ A small voice daemon (voiced.py, Python stdlib) that runs inside Termux on an An
 - 7.12.2026 stage 3 (MANTRA_MANIFEST modules/voice-unified.md §5): Wi-Fi callers sign every request (X-Voice-Ts, X-Voice-Nonce, X-Voice-Sig = HMAC-SHA256(token, ts\nnonce\nMETHOD\npath\nbody), 60 s, once); the plain X-Voice-Token is refused. phonereach signs (sign()). phonesay's saying goes through the one door `voice` (MANTRA_VOICE/tools/voice.py). Guard "who": "reader" = TTT's screen reader speaks (TTT 724). Both phones at dc5f4bf.
 
 - 7.12.2026 guard across devices: GET /guardwait?since=N&t=20 (long poll, answered when "Marko talks into this phone" changes: TTT take or another app on the mic), guard who "remote" with "from" (Mac or the other phone). Used by MANTRA_VOICE tools/guardbridge.py. Both phones at e461cac.
+
+- 7.12.2026 later: Croatian = Edge Gabrijela through her curve (POST /curve stores ~/.voiced/gabrijela.match.wav, ffmpeg afir as langsay eq()); Edge retried 4 times; prebuffer "all" (default): every sentence made first, then one gapless mpv playlist (card follows playlist-pos); phonereach rescans the /24 for a phone whose address changed. Both phones at 876a121.
