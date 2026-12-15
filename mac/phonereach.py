@@ -25,6 +25,7 @@ time, method, path and body; 60 s, once), so the token itself never crosses the 
 never printed, never in a repository.
 """
 import hashlib, hmac, json, os, secrets, subprocess, sys, time, urllib.request
+import os as _os; _os.environ["TAILSCALE_BE_CLI"] = "1"  # 15.12.2026: else the Tailscale binary may open a second menu-bar program
 
 HOME = os.path.expanduser("~")
 ADB = HOME + "/Library/Android/sdk/platform-tools/adb"
