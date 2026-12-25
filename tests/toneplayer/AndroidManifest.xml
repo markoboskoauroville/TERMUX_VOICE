@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.tone">
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <application android:label="Tone test" android:hasCode="true">
+    <activity android:name=".Main" android:exported="true" android:launchMode="singleTop"/>
+    <service android:name=".Play" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
+  </application>
+</manifest>

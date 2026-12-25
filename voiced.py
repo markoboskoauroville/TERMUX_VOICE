@@ -2,6 +2,7 @@
 """voiced: tiny voice daemon for Termux. Plays audio POSTed from the Mac. Stdlib only."""
 import base64, hashlib, hmac, io, re, stat, http.server, ipaddress, json, os, queue, shutil, socket, subprocess, sys, threading, time, urllib.request, urllib.error
 
+VERSION = 1            # whole numbers, from 25.12.2026; the daemon updates itself to a higher one
 PORT = 8840
 HOME = os.path.expanduser("~")
 PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
@@ -382,7 +383,8 @@ KICK = threading.Event()
 # reading begins) or "quiet" (a silent channel); guard_other_apps: any other app on the microphone holds the voice too;
 # subtitle: "shade" only (Marko's rule of 15.11.2026; "screen" = design option B, not built)
 SET = {"speak_channel": "default", "guard_other_apps": True, "subtitle": "shade", "speak_card": "auto", "prebuffer": "flow",
-       "local_fallback": False}
+       "local_fallback": False, "pause_media": True}
+# pause_media: what plays on the phone (Tidal ...) is paused while the voice speaks and plays again after (25.12.2026)
 # prebuffer: "flow" (default since 7.12.2026 evening) = sound as soon as sentence 1 exists, the rest made ahead and joined
 # into the same mpv without a gap; "all" = everything made first (58 s of silence for 8 sentences: never again the default);
 # "stream" = the oldest way, one mpv per sentence (a small gap at every sentence).
@@ -538,6 +540,12 @@ def toggle_pause():
     else:
         STATE["paused"] = not STATE["paused"]
         log("paused" if STATE["paused"] else "resumed")
+        if STATE["paused"] and MEDIA.how in ("focus", "key"):
+            apply_pause()
+            MEDIA.end()                      # he paused the voice: his media plays meanwhile
+            MEDIA.checked = False
+        elif not STATE["paused"] and not MEDIA.checked and proc_alive():
+            MEDIA.begin()
     apply_pause()
 
 # ---- the talk guard (7.12.2026), the same behaviour as the Mac's MicGuard (MANTRA_VOICE voiced.py) ----
@@ -600,9 +608,180 @@ def guard_loop():
                 if STATE["held"] and time.time() - free_since >= QUIET_AFTER:
                     STATE["held"] = False
                     log("guard: Marko stopped, the reading goes on")
+                    if STATE["msg"] and not MEDIA.checked and proc_alive():
+                        MEDIA.begin()
                     apply_pause()
         except Exception as e:
             log("guard: %s" % e)
+
+# ---- the media pauses while the voice speaks (25.12.2026) ----
+# Marko: "I am listening to Tidal and when you speak, you are together ... press pause, you talk, and then you press play."
+# The same rule as the Mac (MANTRA_MANIFEST modules/voice-pauses-media.md): only what PLAYS is paused, several readings in
+# a row pause once, what he paused himself is never started, calls and recordings are not touched. A small helper
+# (mediahold/MediaHold.java, built by mediahold/build.sh into the text below) runs with Android's app_process inside Termux
+# and holds the audio focus; a player that ignores it gets the media key. If voiced or the helper dies, the focus goes back.
+MEDIAHOLD_DEX = """
+ZGV4CjAzOQCBoCLhTnOPKVYjDecNDAQWG9Vi540wmU2IGQAAcAAAAHhWNBIAAAAAAAAAAMQYAACPAAAAcAAAADIAAACsAgAAKAAAAHQDAAAHAAAAVAUAAEUA
+AACMBQAAAwAAALQHAAB0EQAAFAgAAFgOAABpDgAAcQ4AAHYOAACKDgAAjQ4AAJEOAACUDgAAlw4AAJsOAACfDgAApA4AAMsOAADcDgAA6Q4AABYPAAA7DwAA
+Vg8AAHgPAAChDwAAwg8AAO0PAAAQEAAASRAAAGcQAACTEAAAqRAAAMUQAADaEAAA8BAAAAoRAAAuEQAAThEAAHERAACNEQAApxEAAL4RAADbEQAA8xEAAAoS
+AAAcEgAALxIAAEYSAABaEgAAbxIAAIsSAACpEgAAvRIAANgSAADsEgAADRMAACkTAAA/EwAAURMAAHITAACCEwAAixMAAI4TAACSEwAAlhMAAJoTAACdEwAA
+oRMAAKYTAACqEwAAvhMAANMTAADoEwAAAhQAAA8UAAATFAAALxQAADcUAAA+FAAARBQAAEsUAABXFAAAYRQAAGkUAABuFAAAdBQAAHsUAACEFAAAjRQAAK4U
+AADQFAAA5xQAAP0UAAAQFQAAJBUAAC4VAAA+FQAASRUAAFQVAABdFQAAbxUAAIAVAACQFQAAohUAAKwVAAC1FQAAuRUAAMEVAADKFQAA1BUAANkVAADgFQAA
+7RUAAPMVAAACFgAACRYAAA8WAAAcFgAAIhYAACgWAAAtFgAAMRYAAEUWAABKFgAAURYAAFcWAABgFgAAcxYAAHoWAACDFgAAjRYAAJQWAACZFgAArBYAAMAW
+AADQFgAA7xYAAP8WAAAJFwAAFxcAAB4XAAAlFwAAMRcAADsXAABJFwAAUBcAAFkXAABiFwAABAAAAAYAAAALAAAADAAAAA0AAAAOAAAADwAAABAAAAARAAAA
+EgAAABMAAAAUAAAAFQAAABYAAAAXAAAAGAAAABkAAAAaAAAAGwAAABwAAAAdAAAAHgAAAB8AAAAgAAAAIQAAACIAAAAjAAAAJAAAACUAAAAmAAAAJwAAACgA
+AAApAAAAKgAAACsAAAAsAAAALQAAAC4AAAAvAAAAMAAAADEAAAAyAAAAMwAAADQAAAA1AAAAOAAAADwAAABAAAAAQQAAAEIAAAAEAAAAAAAAAAAAAAAFAAAA
+AAAAAMgNAAAGAAAAAQAAAAAAAAAJAAAABQAAANANAAAHAAAABgAAAAAAAAAHAAAABwAAAAAAAAAIAAAACQAAANgNAAAHAAAACgAAAAAAAAAJAAAACwAAAOAN
+AAAKAAAACwAAAOgNAAAHAAAADAAAAAAAAAAHAAAAEgAAAAAAAAAHAAAAHAAAAAAAAAAHAAAAHwAAAAAAAAAJAAAAHwAAANANAAAHAAAAIQAAAAAAAAAKAAAA
+IQAAAPANAAAJAAAAIQAAAPgNAAAHAAAAIgAAAAAAAAAHAAAAJQAAAAAAAAAJAAAAJQAAAAAOAAAJAAAAJQAAAAgOAAAJAAAAJgAAANANAAAJAAAAKAAAABAO
+AAAKAAAAKQAAABgOAAAHAAAAKgAAAAAAAAAHAAAAKwAAAAAAAAA4AAAALQAAAAAAAAA5AAAALQAAANgNAAA6AAAALQAAACAOAAA7AAAALQAAACgOAAA7AAAA
+LQAAADAOAAA7AAAALQAAADgOAAA7AAAALQAAAEAOAAA7AAAALQAAANANAAA7AAAALQAAAEgOAAA8AAAALgAAAAAAAAA9AAAALgAAACAOAAA+AAAALgAAAFAO
+AAA/AAAALgAAAAgOAAAEAA4ARQAAAAQALgBoAAAABAAMAH4AAAAnAB0ATgAAACcAGgBkAAAAJwAdAHUAAAAsACwANwAAAAIAGwABAAAAAgAcAHQAAAADAB4A
+AQAAAAMABQBVAAAAAwAEAFYAAAADABMAVwAAAAMAEwBeAAAAAwATAGAAAAAEABsAAQAAAAQAHABqAAAABAAjAGsAAAAEABsAcgAAAAQAFABzAAAABAAkAHgA
+AAAEACIAegAAAAQAJQCFAAAABQAcAAEAAAAFAAQASAAAAAUAAwCDAAAACAAeAAEAAAAJABsAAQAAAAkABwBIAAAACQAGAIEAAAAJAAYAhAAAAAoAAABiAAAA
+CwAcAAEAAAALAAoASAAAAAsACACAAAAACwAJAIIAAAAOAAEAQwAAAA4AGgBTAAAADgAaAFQAAAAOAAAAXQAAAA4AAQB/AAAADwAHAFgAAAAQAB8AAQAAABEA
+IgABAAAAEQALAFsAAAARABsAhwAAABIAGwB5AAAAEwAAAG0AAAAUAB0AhgAAABQAAgCKAAAAGQAhAAEAAAAZABMAfAAAABsAIAABAAAAHAAbAEoAAAAdACIA
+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
+AQAAAC8AAAACAAAAJQAvAAEAAAABAAAAAQAAAAcAAAABAAAAEgAAAAEAAAAaAAAAAQAAAB4AAAABAAAAMQAAAAIAAAABACwADy9zeXN0ZW0vYmluL2NtZAAG
+PGluaXQ+AANDdHgAEkQ4JCRTeW50aGV0aWNDbGFzcwABSQACSUwAAUoAAUwAAkxJAAJMTAADTExMACVMTWVkaWFIb2xkJCRFeHRlcm5hbFN5bnRoZXRpY0xh
+bWJkYTA7AA9MTWVkaWFIb2xkJEN0eDsAC0xNZWRpYUhvbGQ7ACtMYW5kcm9pZC9jb250ZW50L0F0dHJpYnV0aW9uU291cmNlJEJ1aWxkZXI7ACNMYW5kcm9p
+ZC9jb250ZW50L0F0dHJpYnV0aW9uU291cmNlOwAZTGFuZHJvaWQvY29udGVudC9Db250ZXh0OwAgTGFuZHJvaWQvY29udGVudC9Db250ZXh0V3JhcHBlcjsA
+J0xhbmRyb2lkL21lZGlhL0F1ZGlvQXR0cmlidXRlcyRCdWlsZGVyOwAfTGFuZHJvaWQvbWVkaWEvQXVkaW9BdHRyaWJ1dGVzOwApTGFuZHJvaWQvbWVkaWEv
+QXVkaW9Gb2N1c1JlcXVlc3QkQnVpbGRlcjsAIUxhbmRyb2lkL21lZGlhL0F1ZGlvRm9jdXNSZXF1ZXN0OwA3TGFuZHJvaWQvbWVkaWEvQXVkaW9NYW5hZ2Vy
+JE9uQXVkaW9Gb2N1c0NoYW5nZUxpc3RlbmVyOwAcTGFuZHJvaWQvbWVkaWEvQXVkaW9NYW5hZ2VyOwAqTGFuZHJvaWQvbWVkaWEvQXVkaW9QbGF5YmFja0Nv
+bmZpZ3VyYXRpb247ABRMYW5kcm9pZC9vcy9IYW5kbGVyOwAaTGFuZHJvaWQvb3MvSGFuZGxlclRocmVhZDsAE0xhbmRyb2lkL29zL0xvb3BlcjsAFExhbmRy
+b2lkL29zL1Byb2Nlc3M7ABhMYW5kcm9pZC9vcy9TeXN0ZW1DbG9jazsAIkxkYWx2aWsvYW5ub3RhdGlvbi9FbmNsb3NpbmdDbGFzczsAHkxkYWx2aWsvYW5u
+b3RhdGlvbi9Jbm5lckNsYXNzOwAhTGRhbHZpay9hbm5vdGF0aW9uL01lbWJlckNsYXNzZXM7ABpMZGFsdmlrL2Fubm90YXRpb24vVGhyb3dzOwAYTGphdmEv
+aW8vQnVmZmVyZWRSZWFkZXI7ABVMamF2YS9pby9JbnB1dFN0cmVhbTsAG0xqYXZhL2lvL0lucHV0U3RyZWFtUmVhZGVyOwAWTGphdmEvaW8vT3V0cHV0U3Ry
+ZWFtOwAVTGphdmEvaW8vUHJpbnRTdHJlYW07ABBMamF2YS9pby9SZWFkZXI7ABFMamF2YS9sYW5nL0NsYXNzOwAVTGphdmEvbGFuZy9FeGNlcHRpb247ABJM
+amF2YS9sYW5nL09iamVjdDsAE0xqYXZhL2xhbmcvUHJvY2VzczsAGkxqYXZhL2xhbmcvUHJvY2Vzc0J1aWxkZXI7ABxMamF2YS9sYW5nL1J1bnRpbWVFeGNl
+cHRpb247ABJMamF2YS9sYW5nL1N0cmluZzsAGUxqYXZhL2xhbmcvU3RyaW5nQnVpbGRlcjsAEkxqYXZhL2xhbmcvU3lzdGVtOwAfTGphdmEvbGFuZy9yZWZs
+ZWN0L0NvbnN0cnVjdG9yOwAaTGphdmEvbGFuZy9yZWZsZWN0L01ldGhvZDsAFExqYXZhL3V0aWwvSXRlcmF0b3I7ABBMamF2YS91dGlsL0xpc3Q7AB9MamF2
+YS91dGlsL2NvbmN1cnJlbnQvVGltZVVuaXQ7AA5NZWRpYUhvbGQuamF2YQAHU0VDT05EUwABVgACVkkAAlZKAAJWTAABWgACWkoAA1pKTAACWkwAEltMamF2
+YS9sYW5nL0NsYXNzOwATW0xqYXZhL2xhbmcvT2JqZWN0OwATW0xqYXZhL2xhbmcvU3RyaW5nOwAYYWJhbmRvbkF1ZGlvRm9jdXNSZXF1ZXN0AAthY2Nlc3NG
+bGFncwACYW0AGmFuZHJvaWQuYXBwLkFjdGl2aXR5VGhyZWFkAAZhcHBlbmQABWJ1aWxkAARidXN5AAVjbG9zZQAKY29tLnRlcm11eAAIZGlzcGF0Y2gABmVx
+dWFscwADZXJyAARleGl0AAVmb2N1cwAHZm9jdXM6IAAHZm9yTmFtZQAfZ2V0QWN0aXZlUGxheWJhY2tDb25maWd1cmF0aW9ucwAgZ2V0QWN0aXZlUmVjb3Jk
+aW5nQ29uZmlndXJhdGlvbnMAFWdldEFwcGxpY2F0aW9uQ29udGV4dAAUZ2V0QXR0cmlidXRpb25Tb3VyY2UAEWdldEF0dHJpYnV0aW9uVGFnABJnZXRBdWRp
+b0F0dHJpYnV0ZXMACGdldENsYXNzAA5nZXRDb25zdHJ1Y3RvcgAJZ2V0TG9vcGVyAAlnZXRNZXRob2QAB2dldE1vZGUAEGdldE9wUGFja2FnZU5hbWUAD2dl
+dE91dHB1dFN0cmVhbQAOZ2V0UGFja2FnZU5hbWUAEGdldFN5c3RlbUNvbnRleHQACGdldFVzYWdlAAdoYXNOZXh0AAJpbgAGaW52b2tlAAdpc0VtcHR5AAhp
+dGVyYXRvcgADa2V5AAVrZXk6IAALbGFtYmRhJG9uJDAABG1haW4ADW1lZGlhX3Nlc3Npb24ABW15VWlkAARuYW1lAAtuZXdJbnN0YW5jZQAEbmV4dAAEbm9u
+ZQADb2ZmAAJvbgASb25BdWRpb0ZvY3VzQ2hhbmdlAANvdXQABXBhdXNlAARwbGF5AAdwbGF5aW5nABFwcmVwYXJlTWFpbkxvb3BlcgAFcHJlc3MAB3ByaW50
+bG4ACHJlYWRMaW5lAAVyZWFkeQADcmVxABFyZXF1ZXN0QXVkaW9Gb2N1cwASc2V0QXVkaW9BdHRyaWJ1dGVzAA5zZXRDb250ZW50VHlwZQAdc2V0T25BdWRp
+b0ZvY3VzQ2hhbmdlTGlzdGVuZXIADnNldFBhY2thZ2VOYW1lAAhzZXRVc2FnZQAMc2lsZW50V2l0aGluAAVzbGVlcAAFc3RhcnQACnN5c3RlbU1haW4ACHRv
+U3RyaW5nAAx1cHRpbWVNaWxsaXMABXZhbHVlAAd2YWx1ZU9mAAd3YWl0Rm9yAJ4Bfn5EOHsiYmFja2VuZCI6ImRleCIsImNvbXBpbGF0aW9uLW1vZGUiOiJy
+ZWxlYXNlIiwiaGFzLWNoZWNrc3VtcyI6ZmFsc2UsIm1pbi1hcGkiOjMxLCJzaGEtMSI6ImFiYWFiNDY5YjVlYmQ0ZGQyYmI5MWJhMGVkNmY0NTI3N2ZhYWU0
+Y2EiLCJ2ZXJzaW9uIjoiOC42LjItZGV2In0AAhUBiwEYBAIWAkQECG4XAgIYAYsBHAEYIAIXAYsBHAEYAwAAAQEAgaAElBABEawQAAABBQKAgATUEQMB/BAB
+AcQQAQGQEQEBpBEBAbwRAwAIAAAIAQgBCAiBgATwFQGIIIgWAQmcFgEI9BgBCJgTAQjsEQEIuBkBCMwSAAACAAAAAxgAAAoYAAABAAAAExgAAAEAAAAcGAAA
+gBgAAAAAAAAAAAAAAAAAAJQYAAAAAAAAAQAAAAAAAAAKAAAAjBgAABAAAAAAAAAAAQAAAAAAAAABAAAAjwAAAHAAAAACAAAAMgAAAKwCAAADAAAAKAAAAHQD
+AAAEAAAABwAAAFQFAAAFAAAARQAAAIwFAAAGAAAAAwAAALQHAAABIAAAEAAAABQIAAADIAAADQAAAEwNAAABEAAAEwAAAMANAAACIAAAjwAAAFgOAAAEIAAA
+BAAAAAMYAAAAIAAAAwAAACUYAAADEAAAAwAAAIAYAAAGIAAAAgAAAJwYAAAAEAAAAQAAAMQYAAA=
+"""
+RELEASE_AFTER, NO_SOUND_MAX = 0.7, 90.0
+
+class Media:
+    def __init__(self):
+        self.p, self.how, self.lock, self.checked = None, "", threading.RLock(), False
+        self.lines = queue.Queue()
+    def start(self):
+        """the helper, started while the sentence is being made, so it is ready before the first sound"""
+        with self.lock:
+            if not SET["pause_media"] or HOME == "/root" or (self.p and self.p.poll() is None):
+                return
+            try:
+                raw = base64.b64decode(MEDIAHOLD_DEX)
+                dex = os.path.join(HOME, ".voiced", "mediahold-%s.dex" % hashlib.sha256(raw).hexdigest()[:12])
+                if not os.path.exists(dex):
+                    with open(dex + ".new", "wb") as f:
+                        f.write(raw)
+                    os.chmod(dex + ".new", stat.S_IRUSR)      # Android 14 refuses a dex file that can be written
+                    os.replace(dex + ".new", dex)
+                env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+                env["CLASSPATH"] = dex
+                self.how, self.lines = "", queue.Queue()
+                self.p = subprocess.Popen(["/system/bin/app_process", "/system/bin", "MediaHold"], env=env, text=True, bufsize=1,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                threading.Thread(target=self.read, args=(self.p, self.lines), daemon=True).start()
+            except Exception as e:
+                self.p = None
+                log("media helper does not start: %s" % e)
+    @staticmethod
+    def read(p, lines):
+        for x in p.stdout:
+            lines.put(x.strip())
+        lines.put("")
+    def ask(self, word, answers, limit):
+        try:
+            self.p.stdin.write(word + "\n")
+            end = time.time() + limit
+            while time.time() < end:
+                x = self.lines.get(timeout=max(0.01, end - time.time()))
+                if x in answers:
+                    return x
+                if not x:
+                    break
+        except Exception:
+            pass
+        return ""
+    def begin(self):
+        """just before a sound: pause what plays; returns when it is quiet (at most 4 s, a reading never waits longer)"""
+        if not SET["pause_media"] or eff_paused():
+            return
+        with self.lock:
+            self.checked = True
+            if self.how in ("focus", "key") and self.p and self.p.poll() is None:
+                return
+            self.start()
+            if self.p:
+                self.how = self.ask("on", ("focus", "key", "none", "busy"), 4.0)
+                log("media: %s" % (self.how or "the helper did not answer"))
+                if not self.how:
+                    self.end()
+    def end(self):
+        """the media plays again; the helper ends"""
+        with self.lock:
+            p, how, self.p, self.how = self.p, self.how, None, ""
+            if not p:
+                return
+            try:
+                p.stdin.close()              # the helper gives everything back and ends by itself
+                p.wait(3)
+            except Exception:
+                p.kill()
+            if how in ("focus", "key"):
+                log("media: plays again (%s)" % how)
+    def loop(self):
+        free = mute = None
+        while True:
+            time.sleep(0.1)
+            now = time.time()
+            if not self.p:
+                free = mute = None
+                continue
+            free = (free or now) if STATE["idle"] and Q.empty() else None
+            mute = None if proc_alive() else (mute or now)
+            if (free and now - free >= RELEASE_AFTER) or (mute and now - mute > NO_SOUND_MAX):
+                self.end()
+
+MEDIA = Media()
 
 def split_sentences(text):
     return [x for x in re.split(r"(?<=[.!?])\s+", text.strip()) if x] or [text]
@@ -625,6 +804,7 @@ def play_sentence(path):
         if not cmd:
             log("no player found")
             return None
+    MEDIA.begin()
     t0 = time.time()
     errf = os.path.join(TMP, "voiced-player.err")
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(errf, "w"))
@@ -670,6 +850,7 @@ def play_all(files, on_index):
     cmd = [mpv, "--no-video", "--really-quiet", "--no-terminal", "--gapless-audio=yes", "--prefetch-playlist=yes",
            "--speed=%s" % STATE["speed"], "--input-ipc-server=" + SOCK] + (["--pause"] if eff_paused() else []) + files
     STATE["engine"] = "mpv"
+    MEDIA.begin()
     t0 = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     STATE["proc"] = p
@@ -783,6 +964,7 @@ def flow_play(sents, files, evs, t_in, counts):
         while i < n and evs[i].is_set():
             f = files[i]
             if f and p is None:
+                MEDIA.begin()
                 p = subprocess.Popen([mpv, "--no-video", "--really-quiet", "--no-terminal", "--idle=yes", "--gapless-audio=yes",
                                       "--prefetch-playlist=yes", "--speed=%s" % STATE["speed"], "--input-ipc-server=" + SOCK]
                                      + (["--pause"] if eff_paused() else []) + [f], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -983,6 +1165,8 @@ def worker():
         item = Q.get()
         STATE["cur_item"] = item
         STATE["idle"] = False
+        MEDIA.checked = False
+        threading.Thread(target=MEDIA.start, daemon=True).start()
         try:
             run_message(item)
         except Exception as e:
@@ -1023,7 +1207,7 @@ def notifier():
             b = "Speed %.2f\u00d7 \u00b7 queue %d \u00b7 sentence %d of %d" % (STATE["speed"], Q.qsize(), i + 1, len(sents))
             if b != last_b:
                 last_b = b
-                notify("voiced-ctl", "Voice controls", b, [("\u23f9 stop", "stop"), ("\u21bb restart", "restart"), ("\u23ed next", "next")],
+                notify("voiced-ctl", "Voice controls \u00b7 v%d" % VERSION, b, [("\u23f9 stop", "stop"), ("\u21bb restart", "restart"), ("\u23ed next", "next")],
                        True, "default", None, CHANNELS["ctl"])
             shown = True
         elif shown and Q.empty():
@@ -1107,6 +1291,33 @@ def lan_ip():
 SAYLOCK = threading.Lock()
 SAYID = [int(time.time()) % 100000 * 10]
 
+def install_code(code):
+    compile(code, "voiced.py", "exec")
+    me = os.path.abspath(__file__)
+    with open(me + ".new", "wb") as f:
+        f.write(code)
+    os.replace(me + ".new", me)
+
+def restart_me():
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
+def self_update():
+    """a higher VERSION on GitHub is taken at start and every 6 hours, only while nothing is being read (25.12.2026)"""
+    time.sleep(20)
+    while True:
+        try:
+            code = urllib.request.urlopen(RAW + "?t=%d" % time.time(), timeout=20).read()
+            m = re.search(rb"^VERSION = (\d+)", code, re.M)
+            if m and int(m[1]) > VERSION:
+                while not (STATE["idle"] and Q.empty() and not MEDIA.p):
+                    time.sleep(2)
+                install_code(code)
+                log("updated by itself: v%d -> v%d, restarting" % (VERSION, int(m[1])))
+                restart_me()
+        except Exception as e:
+            log("self update: %s" % str(e)[:80])
+        time.sleep(6 * 3600)
+
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1139,7 +1350,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/health"):
             m = STATE["msg"]
-            self.send(200, {"ok": True, "device": DEVICE, "proot": HOME == "/root", "queued": Q.qsize(), "speaking": bool(m),
+            self.send(200, {"ok": True, "version": VERSION, "media": MEDIA.how, "device": DEVICE, "proot": HOME == "/root", "queued": Q.qsize(), "speaking": bool(m),
                             "paused": STATE["paused"], "speed": STATE["speed"], "engine": STATE["engine"], "mpv": bool(shutil.which("mpv")), "ffmpeg": bool(shutil.which("ffmpeg")), "hr_curve": os.path.exists(CURVE),
                             "sentence": (m["sents"][m["idx"]] if m else None), "index": (m["idx"] + 1 if m else 0), "of": (len(m["sents"]) if m else 0),
                             "from": (m["from"] if m else None),
@@ -1247,7 +1458,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     or j.get("speak_card") not in (None, "auto", "termux") or j.get("prebuffer") not in (None, "flow", "all", "stream"):
                 bad.append("value")
             if bad:
-                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade, speak_card auto|termux, prebuffer flow|all|stream, local_fallback true|false", "bad": bad})
+                return self.send(400, {"ok": False, "error": "settings: speak_channel default|quiet, guard_other_apps true|false, subtitle shade, speak_card auto|termux, prebuffer flow|all|stream, local_fallback true|false, pause_media true|false", "bad": bad})
             SET.update(j)
             save_settings()
             if "speak_channel" in j:
@@ -1309,20 +1520,18 @@ class H(http.server.BaseHTTPRequestHandler):
                     ref = None
                 url = RAW.replace("/main/", "/%s/" % ref) if ref and re.fullmatch(r"[0-9a-f]{7,40}", ref) else RAW + "?t=%d" % time.time()
                 code = urllib.request.urlopen(url, timeout=20).read()
-                compile(code, "voiced.py", "exec")
-                me = os.path.abspath(__file__)
-                with open(me + ".new", "wb") as f:
-                    f.write(code)
-                os.replace(me + ".new", me)
+                install_code(code)
             except Exception as e:
                 log("update failed: %s" % e)
                 return self.send(500, {"ok": False, "error": str(e)[:100]})
             log("updated (%d bytes), restarting" % len(code))
             self.send(200, {"ok": True, "bytes": len(code), "restarting": True})
-            threading.Timer(0.7, lambda: os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])).start()
+            threading.Timer(0.7, restart_me).start()
         elif self.path.startswith("/quit"):
             self.send(200, {"ok": True})
             log("quit requested")
+            if proc_alive():
+                STATE["proc"].terminate()
             threading.Timer(0.3, lambda: os._exit(0)).start()
         elif self.path.startswith("/now"):
             n = int(self.headers.get("Content-Length") or 0)
@@ -1402,6 +1611,8 @@ if __name__ == "__main__":
     threading.Thread(target=ensure_channels, daemon=True).start()
     threading.Thread(target=notifier, daemon=True).start()
     threading.Thread(target=guard_loop, daemon=True).start()
+    threading.Thread(target=MEDIA.loop, daemon=True).start()
+    threading.Thread(target=self_update, daemon=True).start()
     threading.Thread(target=ensure_mpv, daemon=True).start()
     threading.Thread(target=ensure_ffmpeg, daemon=True).start()
     threading.Thread(target=ensure_edge, daemon=True).start()

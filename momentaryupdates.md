@@ -51,3 +51,5 @@ Marko, 15.11.2026, word for word (relayed, standing design rule):
 "So basically we are quitting this thing which is putting pop ups with the subtitles. We have new shade style. We keeping the shade style."
 
 Rule: on the phones no subtitle pop-ups or overlays anywhere, ever; voice status only in the notification shade, and only while speaking.
+
+- 25.12.2026 about 17:25, Marko: "Please update the voice engine on my Pixel phone and any other phone. It needs to send media key when it speaks. It needs to pause my media. I am listening to Tidal and when you speak, you are together, so I cannot hear you at all. Nothing. I want you to press pause, you talk, and then you press play after you finish talk."
